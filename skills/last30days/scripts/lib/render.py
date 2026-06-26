@@ -8,7 +8,7 @@ from collections import Counter
 from datetime import date
 from urllib.parse import urlparse
 
-from . import dates, schema, signals, skill_meta
+from . import dates, relevance, schema, signals, skill_meta
 
 
 def _skill_version() -> str:
@@ -2087,6 +2087,10 @@ def _render_top_comments(report, limit: int = 8) -> list[str]:
     seen: set[str] = set()
     scored: list[tuple[float, schema.Candidate, schema.SourceItem, dict, str]] = []
     for cand in report.ranked_candidates:
+        # Skip comments from off-topic threads — avoids high-voted but tangentially
+        # related posts dominating niche topics (issue #641).
+        if cand.local_relevance < relevance.RELEVANCE_FLOOR:
+            continue
         for item in cand.source_items:
             # _top_comments_list applies the per-source min-score threshold and
             # the 3-per-item cap, so trivial comments don't surface here either.
@@ -2100,7 +2104,10 @@ def _render_top_comments(report, limit: int = 8) -> list[str]:
                 if key in seen:
                     continue
                 seen.add(key)
-                strength = signals.normalized_comment_vote(cand.source, tc.get("score"))
+                # Blend vote strength (60%) with thread relevance (40%) so comments
+                # from on-topic threads rank above off-topic viral comments.
+                vote_strength = signals.normalized_comment_vote(cand.source, tc.get("score"))
+                strength = 0.6 * vote_strength + 0.4 * cand.local_relevance
                 scored.append((strength, cand, item, tc, body))
     if len(scored) < 2:
         return []
