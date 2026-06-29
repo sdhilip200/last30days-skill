@@ -2086,10 +2086,15 @@ def _render_top_comments(report, limit: int = 8) -> list[str]:
     """
     seen: set[str] = set()
     scored: list[tuple[float, schema.Candidate, schema.SourceItem, dict, str]] = []
+    floor_candidates = [
+        cand for cand in report.ranked_candidates
+        if cand.local_relevance >= relevance.RELEVANCE_FLOOR
+    ]
+    apply_relevance_floor = len(floor_candidates) >= relevance.MIN_ON_TOPIC
     for cand in report.ranked_candidates:
-        # Skip comments from off-topic threads — avoids high-voted but tangentially
-        # related posts dominating niche topics (issue #641).
-        if cand.local_relevance < relevance.RELEVANCE_FLOOR:
+        # Skip comments from off-topic threads only when enough candidates clear
+        # the floor; sparse niche topics should still surface their best comments.
+        if apply_relevance_floor and cand.local_relevance < relevance.RELEVANCE_FLOOR:
             continue
         for item in cand.source_items:
             # _top_comments_list applies the per-source min-score threshold and
