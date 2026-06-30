@@ -5,10 +5,12 @@ import subprocess
 import sys
 import textwrap
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
+from lib import bird_x
 from lib.bird_x import parse_bird_response
 
 
@@ -30,6 +32,57 @@ class TestBirdXEngagementZero(unittest.TestCase):
         items = parse_bird_response(tweets, "test query")
         self.assertEqual(0, items[0]["engagement"]["likes"])
         self.assertEqual(5, items[0]["engagement"]["reposts"])
+
+
+class FakeBirdProcess:
+    def __init__(self, stdout: str, stderr: str = "", returncode: int = 0):
+        self._stdout = stdout
+        self._stderr = stderr
+        self.returncode = returncode
+        self.pid = 12345
+
+    def communicate(self, timeout=None):
+        return self._stdout, self._stderr
+
+    def kill(self):
+        pass
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+class TestBirdHandleSearchRuntime(unittest.TestCase):
+    def test_handle_search_accepts_valid_json_stdout_with_nonzero_exit(self):
+        tweets = [
+            {
+                "id": "1",
+                "text": "Windows Node 24 search result",
+                "permanent_url": "https://x.com/example/status/1",
+                "author": {"username": "example"},
+            }
+        ]
+        proc = FakeBirdProcess(
+            stdout=json.dumps(tweets),
+            stderr="Assertion failed: UV_HANDLE_CLOSING",
+            returncode=1,
+        )
+
+        with mock.patch("lib.bird_x.subprocess.Popen", return_value=proc):
+            items = bird_x.search_handles(
+                ["example"], "Windows Node 24", "2026-01-01", count_per=1
+            )
+
+        self.assertEqual(1, len(items))
+        self.assertEqual("https://x.com/example/status/1", items[0]["url"])
+
+    def test_handle_search_uses_utf8_decoding_with_replacement(self):
+        proc = FakeBirdProcess(stdout="[]")
+
+        with mock.patch("lib.bird_x.subprocess.Popen", return_value=proc) as popen:
+            bird_x.search_handles(["example"], "Windows Node 24", "2026-01-01", count_per=1)
+
+        self.assertEqual("utf-8", popen.call_args.kwargs["encoding"])
+        self.assertEqual("replace", popen.call_args.kwargs["errors"])
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required for vendored Bird tests")

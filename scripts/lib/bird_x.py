@@ -350,6 +350,8 @@ def search_handles(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 preexec_fn=preexec,
                 env=_subprocess_env(),
             )
@@ -365,15 +367,20 @@ def search_handles(
                 _log(f"Handle search timed out for @{handle}")
                 return []
 
-            if proc.returncode != 0:
-                _log(f"Handle search failed for @{handle}: {(stderr or '').strip()}")
-                return []
-
             output = (stdout or "").strip()
             if not output:
+                if proc.returncode != 0:
+                    _log(f"Handle search failed for @{handle}: {(stderr or '').strip()}")
                 return []
 
-            response = json.loads(output)
+            try:
+                response = json.loads(output)
+            except json.JSONDecodeError:
+                if proc.returncode != 0:
+                    _log(f"Handle search failed for @{handle}: {(stderr or '').strip()}")
+                else:
+                    _log(f"Invalid JSON from handle search for @{handle}")
+                return []
             return parse_bird_response(response, query=core_topic)
 
         except json.JSONDecodeError:
