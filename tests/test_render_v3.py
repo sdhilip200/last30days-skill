@@ -1,6 +1,7 @@
+import copy
 import unittest
 
-from lib import render, schema
+from lib import hiring_signals, render, schema
 
 
 def sample_report() -> schema.Report:
@@ -84,6 +85,25 @@ def sample_report() -> schema.Report:
     )
 
 
+def mixed_representative_report() -> schema.Report:
+    report = sample_report()
+    missed_representative = report.ranked_candidates[0]
+    missed_representative.final_score = 14
+    missed_representative.explanation = (
+        "fallback-local-score (entity-miss demotion)"
+    )
+    qualifying_member = copy.deepcopy(missed_representative)
+    qualifying_member.candidate_id = "c2"
+    qualifying_member.title = "Solid nonrepresentative evidence"
+    qualifying_member.snippet = "Solid nonrepresentative evidence snippet."
+    qualifying_member.final_score = 72
+    qualifying_member.explanation = "high-signal result"
+    report.ranked_candidates.append(qualifying_member)
+    report.clusters[0].candidate_ids.append("c2")
+    report.clusters[0].score = 72
+    return report
+
+
 class RenderV3Tests(unittest.TestCase):
     def test_render_compact_includes_cluster_first_sections(self):
         text = render.render_compact(sample_report())
@@ -114,6 +134,205 @@ class RenderV3Tests(unittest.TestCase):
         report.errors_by_source = {"x": "HTTP 400: Bad Request"}
         text = render.render_compact(report)
         self.assertIn("## Source Errors", text)
+
+    def test_failed_x_bookmark_workflow_query_emits_no_solid_floor(self):
+        """Regression: generic token overlap must not turn all-zero X noise
+        into findings or quotable comments for a compound workflow query."""
+        report = sample_report()
+        report.topic = (
+            "AI-assisted X bookmark triage, knowledge capture, "
+            "and safe engagement automation"
+        )
+        report.query_plan.raw_topic = report.topic
+        report.clusters[0].score = 0
+        report.ranked_candidates[0].final_score = 0
+        report.ranked_candidates[0].explanation = (
+            "fallback-local-score (entity-miss demotion)"
+        )
+        report.ranked_candidates[0].source_items[0].metadata["top_comments"] = [
+            {
+                "excerpt": "An unrelated but highly voted comment one.",
+                "score": 500,
+            },
+            {
+                "excerpt": "An unrelated but highly voted comment two.",
+                "score": 400,
+            },
+        ]
+
+        text = render.render_compact(report)
+
+        self.assertIn("**Nothing solid this window.**", text)
+        self.assertNotIn("### 1. Grounded result", text)
+        self.assertNotIn("## Top Community Comments", text)
+        self.assertIn("## Stats", text)
+        self.assertIn("All agents reported back!", text)
+
+    def test_positive_cluster_with_only_entity_miss_representatives_is_rejected(self):
+        report = sample_report()
+        report.clusters[0].score = 30
+        report.ranked_candidates[0].final_score = 30
+        report.ranked_candidates[0].explanation = (
+            "fallback-local-score (entity-miss demotion)"
+        )
+
+        text = render.render_compact(report)
+
+        self.assertIn("**Nothing solid this window.**", text)
+        self.assertNotIn("### 1. Grounded result", text)
+
+    def test_qualifying_nonrepresentative_preserves_cluster_and_becomes_visible(self):
+        text = render.render_compact(mixed_representative_report())
+
+        self.assertNotIn("**Nothing solid this window.**", text)
+        self.assertIn("### 1. Grounded result", text)
+        self.assertIn("Solid nonrepresentative evidence", text)
+
+    def test_compact_and_comparison_preserve_all_qualifying_representatives(self):
+        report = sample_report()
+        second_representative = copy.deepcopy(report.ranked_candidates[0])
+        second_representative.candidate_id = "c2"
+        second_representative.title = "Second qualifying representative"
+        second_representative.snippet = "Independent supporting evidence."
+        report.ranked_candidates.append(second_representative)
+        report.clusters[0].candidate_ids.append("c2")
+        report.clusters[0].representative_ids.append("c2")
+
+        renderers = {
+            "compact": render.render_compact,
+            "comparison": lambda value: render.render_comparison_multi(
+                [("Example", value)]
+            ),
+        }
+        for name, renderer in renderers.items():
+            with self.subTest(mode=name):
+                text = renderer(report)
+                self.assertIn("Second qualifying representative", text)
+
+    def test_no_solid_cluster_suppresses_auxiliary_candidate_sections(self):
+        report = sample_report()
+        report.clusters[0].score = 0
+        report.ranked_candidates[0].title = "Could this rejected take leak?"
+        report.ranked_candidates[0].fun_score = 90
+        second_candidate = copy.deepcopy(report.ranked_candidates[0])
+        second_candidate.candidate_id = "c2"
+        second_candidate.title = "Another rejected but funny take?"
+        second_candidate.fun_score = 80
+        report.ranked_candidates.append(second_candidate)
+        report.clusters[0].candidate_ids.append("c2")
+        report.clusters[0].representative_ids.append("c2")
+
+        renderers = {
+            "compact": render.render_compact,
+            "comparison": lambda value: render.render_comparison_multi(
+                [("Example", value)]
+            ),
+            "full": render.render_full,
+            "brief": render.render_brief,
+        }
+        for name, renderer in renderers.items():
+            with self.subTest(mode=name):
+                text = renderer(report)
+                self.assertIn("Nothing solid this window.", text)
+                self.assertNotIn("## Best Takes", text)
+                self.assertNotIn("## Narrative Hooks", text)
+                self.assertNotIn("## Audience Questions", text)
+
+    def test_rejected_cluster_cannot_feed_auxiliary_sections(self):
+        report = sample_report()
+        rejected_item = copy.deepcopy(report.ranked_candidates[0].source_items[0])
+        rejected_item.item_id = "rejected-reddit"
+        rejected_item.url = "https://example.com/rejected"
+        rejected_item.metadata["top_comments"] = [
+            {"excerpt": "Rejected comment one must remain hidden.", "score": 99},
+            {"excerpt": "Rejected comment two must remain hidden.", "score": 98},
+        ]
+        rejected_candidate = copy.deepcopy(report.ranked_candidates[0])
+        rejected_candidate.candidate_id = "c-rejected"
+        rejected_candidate.item_id = rejected_item.item_id
+        rejected_candidate.title = "Could rejected evidence become a question?"
+        rejected_candidate.url = rejected_item.url
+        rejected_candidate.fun_score = 95
+        rejected_candidate.source_items = [rejected_item]
+
+        job_item = schema.SourceItem(
+            item_id="rejected-job",
+            source="jobs",
+            title="Rejected Strategic Engineer",
+            body="Founding enterprise security role.",
+            url="https://example.com/jobs/rejected",
+            container="Engineering",
+            published_at="2026-03-15",
+            metadata={"department": "Engineering"},
+        )
+        job_candidate = copy.deepcopy(rejected_candidate)
+        job_candidate.candidate_id = "c-rejected-job"
+        job_candidate.item_id = job_item.item_id
+        job_candidate.source = "jobs"
+        job_candidate.title = job_item.title
+        job_candidate.url = job_item.url
+        job_candidate.fun_score = None
+        job_candidate.source_items = [job_item]
+        report.ranked_candidates.extend([rejected_candidate, job_candidate])
+        report.clusters.append(schema.Cluster(
+            cluster_id="cluster-rejected",
+            title="Rejected cluster",
+            candidate_ids=["c-rejected", "c-rejected-job"],
+            representative_ids=["c-rejected"],
+            sources=["reddit", "jobs"],
+            score=0,
+        ))
+        report.artifacts["hiring_signals"] = hiring_signals.analyze(
+            [job_item],
+            explicit=True,
+            topic=report.topic,
+        )
+
+        renderers = {
+            "compact": render.render_compact,
+            "registered": lambda value: render.render_compact(
+                value,
+                register="creator",
+            ),
+            "context": render.render_context,
+            "brief": render.render_brief,
+        }
+        for name, renderer in renderers.items():
+            with self.subTest(mode=name):
+                text = renderer(report)
+                self.assertIn("Grounded result", text)
+                self.assertNotIn("Rejected comment", text)
+                self.assertNotIn("Could rejected evidence", text)
+                self.assertNotIn("Rejected Strategic Engineer", text)
+
+    def test_all_report_modes_promote_qualifying_nonrepresentative(self):
+        renderers = {
+            "comparison": lambda report: render.render_comparison_multi(
+                [("Example", report)]
+            ),
+            "full": render.render_full,
+            "context": render.render_context,
+            "brief": render.render_brief,
+        }
+
+        for name, renderer in renderers.items():
+            with self.subTest(mode=name):
+                text = renderer(mixed_representative_report())
+                self.assertNotIn("Nothing solid this window.", text)
+                self.assertIn("Solid nonrepresentative evidence", text)
+
+    def test_comparison_context_suppresses_all_miss_cluster(self):
+        report = sample_report()
+        report.ranked_candidates[0].final_score = 14
+        report.ranked_candidates[0].explanation = (
+            "fallback-local-score (entity-miss demotion)"
+        )
+        report.clusters[0].score = 72
+
+        text = render.render_comparison_multi_context([("Example", report)])
+
+        self.assertIn("Nothing solid this window.", text)
+        self.assertNotIn("- Grounded result [", text)
 
 
 class OutputEnvelopeTests(unittest.TestCase):
@@ -190,6 +409,49 @@ class OutputEnvelopeTests(unittest.TestCase):
         # Aggregate of all citation counts (4+3+2 = 9) — confirms multi-item
         # engagement summation also lands correctly.
         self.assertIn("9 citations", text)
+
+    def _linkedin_item(self, item_id: str, likes: int, comments: int) -> schema.SourceItem:
+        return schema.SourceItem(
+            item_id=item_id,
+            source="linkedin",
+            title=f"LinkedIn post about test topic ({item_id})",
+            body="LinkedIn post body.",
+            url="https://www.linkedin.com/posts/example",
+            container="LinkedIn",
+            published_at="2026-03-16",
+            date_confidence="high",
+            engagement={"likes": likes, "comments": comments},
+            metadata={},
+        )
+
+    def test_emoji_footer_includes_linkedin_when_present(self):
+        # Regression: LinkedIn items survived retrieval/normalize/dedup and
+        # were counted in ## Stats, but were dropped from the emoji-tree
+        # footer because _FOOTER_SOURCES omitted linkedin. The pass-through
+        # block users read then showed no LinkedIn line at all, so an 8-item
+        # LinkedIn run looked like the source never ran.
+        report = sample_report()
+        report.items_by_source["linkedin"] = [self._linkedin_item("li1", 140, 7)]
+        text = render.render_compact(report)
+        self.assertIn("👔 LinkedIn:", text)
+        self.assertIn("1 post", text)
+        self.assertIn("140 likes", text)
+        self.assertIn("7 comments", text)
+
+    def test_stats_linkedin_engagement_and_label(self):
+        # ENGAGEMENT_DISPLAY and SOURCE_LABELS also omitted linkedin, so the
+        # ## Stats line rendered as a bare title-cased "Linkedin: N items"
+        # with no engagement summary.
+        report = sample_report()
+        report.items_by_source["linkedin"] = [
+            self._linkedin_item("li1", 140, 7),
+            self._linkedin_item("li2", 57, 2),
+        ]
+        text = render.render_compact(report)
+        self.assertIn("- LinkedIn: 2 items", text)
+        self.assertIn("197likes", text)
+        self.assertIn("9cmt", text)
+        self.assertNotIn("- Linkedin:", text)
 
     def test_canonical_boundary_scopes_pass_through_to_footer(self):
         text = render.render_compact(sample_report())
@@ -297,6 +559,59 @@ class RenderTopCommentsTests(unittest.TestCase):
             errors_by_source={},
         )
 
+    def _diversity_candidate(self, source, item_id, comments):
+        item = schema.SourceItem(
+            item_id=item_id, source=source, title="t", body="b",
+            url=f"https://example.com/{item_id}", published_at="2026-03-15",
+            engagement={"views": 1000}, metadata={"top_comments": comments},
+        )
+        return schema.Candidate(
+            candidate_id=item_id, item_id=item_id, source=source, title="t",
+            url=f"https://example.com/{item_id}", snippet="s",
+            subquery_labels=["primary"], native_ranks={"primary:" + source: 1},
+            local_relevance=0.9, freshness=90, engagement=88, source_quality=1.0,
+            rrf_score=0.02, rerank_score=92, final_score=90, sources=[source],
+            source_items=[item],
+        )
+
+    def _diversity_report(self, candidates):
+        return schema.Report(
+            topic="t", range_from="2026-02-14", range_to="2026-03-16",
+            generated_at="2026-03-16T00:00:00+00:00",
+            provider_runtime=schema.ProviderRuntime(
+                reasoning_provider="gemini", planner_model="m", rerank_model="m"),
+            query_plan=schema.QueryPlan(
+                intent="breaking_news", freshness_mode="strict_recent",
+                cluster_mode="story", raw_topic="t",
+                subqueries=[schema.SubQuery(label="primary", search_query="t", ranking_query="t?", sources=["youtube"])],
+                source_weights={"youtube": 1.0}),
+            clusters=[], ranked_candidates=candidates,
+            items_by_source={}, errors_by_source={})
+
+    def test_top_comments_rank_based_diversity(self):
+        """U3: a viral platform can't sweep the list -- top-3-of-each beats
+        4th-of-any. 4 YouTube videos (3 high-vote comments each) + 1 TikTok video
+        (2 low-vote comments) must still surface BOTH TikTok comments."""
+        yt_cands = []
+        for v in range(4):
+            comments = [
+                {"score": 3000 - v * 100 - i, "excerpt": f"youtube video {v} comment {i} text", "author": f"yt{v}{i}"}
+                for i in range(3)
+            ]
+            yt_cands.append(self._diversity_candidate("youtube", f"yt{v}", comments))
+        tt_cand = self._diversity_candidate("tiktok", "tt0", [
+            {"score": 50, "excerpt": "tiktok killer comment one text", "author": "ttA"},
+            {"score": 40, "excerpt": "tiktok killer comment two text", "author": "ttB"},
+        ])
+        report = self._diversity_report(yt_cands + [tt_cand])
+        lines = render._render_top_comments(report, limit=8)
+        blob = "\n".join(lines)
+        # Both low-vote TikTok comments surface despite 12 higher-vote YouTube ones.
+        self.assertIn("tiktok killer comment one text", blob)
+        self.assertIn("tiktok killer comment two text", blob)
+        # TikTok's #1 appears before YouTube's 3rd-ranked comment (round-robin).
+        self.assertLess(blob.index("tiktok killer comment one"), blob.index("comment 2 text"))
+
     def test_reddit_5_comments_renders_top_3(self):
         """Reddit candidate with 5 comments (scores 500, 200, 50, 8, 3) renders 3."""
         comments = [
@@ -354,10 +669,15 @@ class RenderTopCommentsTests(unittest.TestCase):
         ]
         report = self._make_report_with_comments(source="youtube", top_comments=comments)
         text = render.render_compact(report)
-        # YouTube authors render with @ prefix now.
+        # YouTube authors render with @ prefix; "likes" label.
         self.assertIn("@alice (120 likes): legit fire tutorial", text)
         self.assertIn("@bob (60 likes): saved me hours", text)
-        self.assertNotIn("@carol (10 likes)", text)
+        # The per-candidate CARD still applies the 50-like threshold: carol (10)
+        # does not appear on the card (colon-format line).
+        self.assertNotIn("@carol (10 likes):", text)
+        # But the cross-platform Top Community Comments list surfaces her (U3:
+        # rank-based, no absolute floor -- a low-vote comment can be gold).
+        self.assertIn('"below threshold" — @carol (10 likes)', text)
 
     def test_reddit_comment_without_author_falls_back_to_legacy_label(self):
         """When author is missing or [deleted], render falls back to 'Comment (...)'."""
@@ -400,7 +720,13 @@ class RenderTopCommentsTests(unittest.TestCase):
         text = render.render_compact(report)
         self.assertIn("@a (2000 likes): this aged well", text)
         self.assertIn("@b (600 likes): so real", text)
-        self.assertNotIn("@c (400 likes)", text)
+        # Card still applies the 500 threshold: c (400) not on the card.
+        self.assertNotIn("@c (400 likes):", text)
+        # Community list surfaces c (it's the item's #3, within the 3-per-item cap;
+        # U3 drops the absolute floor there).
+        self.assertIn('"below tt threshold" — @c (400 likes)', text)
+        # d (50) is the item's 4th comment -> dropped by the 3-per-item cap, so it
+        # never appears anywhere.
         self.assertNotIn("@d (50 likes)", text)
 
 
@@ -652,6 +978,7 @@ class RenderBriefTests(unittest.TestCase):
             source_items=[],
         )
         report.ranked_candidates.append(question_candidate)
+        report.clusters[0].candidate_ids.append("cq")
         text = render.render_brief(report)
         self.assertIn("## Audience Questions", text)
         self.assertIn("What are the best prompting tricks for Claude?", text)
@@ -686,6 +1013,7 @@ class RenderBriefTests(unittest.TestCase):
                 source_quality=0.8, rrf_score=0.01, final_score=70,
                 sources=["reddit"], source_items=[],
             ))
+            report.clusters[0].candidate_ids.append(f"cdup{i}")
         text = render.render_brief(report)
         self.assertEqual(text.count("What is the best approach?"), 1)
 
@@ -862,6 +1190,65 @@ class TranscriptCaveatTests(unittest.TestCase):
         )
 
 
+class TestUntrustedEvidenceSanitization(unittest.TestCase):
+    """Scraped markdown must not mint structural ## headings in evidence (#874)."""
+
+    def test_format_untrusted_evidence_indents_and_escapes_headings(self):
+        raw = (
+            "Sales Operations Key Account Manager at Traeger Grills · JobsRadar\n"
+            "\n"
+            "Jobs› Companies› Traeger Grills\n"
+            "\n"
+            "## About this Sales Operations Key Account Manager role at Traeger Grills\n"
+            "\n"
+            "Traeger Grills · Onsite · Salt Lake City, UT"
+        )
+        formatted = render._format_untrusted_evidence(raw, 360)
+        self.assertNotRegex(formatted, r"(?m)^## ")
+        self.assertIn(r"\#\# About this Sales Operations", formatted)
+        # Continuation lines stay under the Evidence bullet indent.
+        for line in formatted.splitlines()[1:]:
+            self.assertTrue(line.startswith("     ") or line == "     ")
+
+    def test_render_candidate_evidence_has_no_column_zero_heading(self):
+        item = schema.SourceItem(
+            item_id="j1",
+            source="jobs",
+            title="Sales Operations Key Account Manager",
+            body="body",
+            url="https://jobs-radar.com/job/example",
+            published_at="2026-07-01",
+            date_confidence="high",
+            engagement={},
+            snippet=(
+                "Sales Operations role\n\n"
+                "## About this Sales Operations Key Account Manager role at Traeger Grills\n"
+                "Welcome To The Traegerhood"
+            ),
+        )
+        candidate = schema.Candidate(
+            candidate_id="c1",
+            item_id=item.item_id,
+            source="jobs",
+            title=item.title,
+            url=item.url,
+            snippet=item.snippet,
+            subquery_labels=["primary"],
+            native_ranks={"jobs": 1},
+            local_relevance=1.0,
+            freshness=1,
+            engagement=1,
+            source_quality=1.0,
+            rrf_score=1.0,
+            sources=["jobs"],
+            source_items=[item],
+        )
+        text = "\n".join(render._render_candidate(candidate, "1."))
+        self.assertIn("   - Evidence:", text)
+        self.assertNotRegex(text, r"(?m)^## ")
+        self.assertIn(r"\#\# About this Sales Operations", text)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -926,6 +1313,30 @@ class TestRenderTopCommentsBlock(unittest.TestCase):
         text = render.render_compact(report)
         block = text.split("## Top Community Comments", 1)[1]
         self.assertIn("TurkiYe", block)
+
+    def test_excludes_comments_from_entity_miss_candidate_in_mixed_report(self):
+        missed = self._cand(
+            "missed",
+            "reddit",
+            5000,
+            "viral but unrelated entity-miss comment",
+        )
+        missed.final_score = 0
+        missed.explanation = "fallback-local-score (entity-miss demotion)"
+        report = self._report(
+            [
+                missed,
+                self._cand("good-a", "reddit", 100, "first relevant comment here"),
+                self._cand("good-b", "reddit", 90, "second relevant comment here"),
+            ],
+            representative_ids=["good-a"],
+        )
+
+        block = "\n".join(render._render_top_comments(report))
+
+        self.assertNotIn("viral but unrelated", block)
+        self.assertIn("first relevant comment", block)
+        self.assertIn("second relevant comment", block)
 
     def test_block_inside_evidence_envelope(self):
         report = self._report(

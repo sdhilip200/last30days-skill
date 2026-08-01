@@ -957,7 +957,8 @@ class TestYtdlpFastFail(unittest.TestCase):
         """token present -> one attempt, shortened timeout, no retry sleeps."""
         with tempfile.TemporaryDirectory() as temp_dir:
             status = {}
-            with mock.patch.object(youtube_yt, "is_ytdlp_installed", return_value=True), \
+            with mock.patch.dict(os.environ, {"LAST30DAYS_YT_TRANSCRIPT_FAST_TIMEOUT": ""}), \
+                 mock.patch.object(youtube_yt, "is_ytdlp_installed", return_value=True), \
                  mock.patch.object(youtube_yt.subproc, "run_with_timeout",
                                    return_value=self._transient_fail()) as run_mock, \
                  mock.patch.object(youtube_yt.time, "sleep") as sleep_mock:
@@ -1042,20 +1043,27 @@ class TestScTranscriptParsing(unittest.TestCase):
 
 
 class TestYoutubeCommentsGating(unittest.TestCase):
-    """YouTube comments default-on gating (U5)."""
+    """The legacy ScrapeCreators comment path, which applies only when yt-dlp
+    is absent. With yt-dlp installed, comments are free and need no opt-in —
+    see tests/test_youtube_comments_ytdlp.py."""
 
-    def test_default_on_with_key_and_no_include_sources(self):
+    def test_off_with_key_and_no_include_sources(self):
+        """SC path: key without INCLUDE_SOURCES does NOT fetch comments."""
         from lib import env
-        self.assertTrue(env.is_youtube_comments_available({"SCRAPECREATORS_API_KEY": "k"}))
+        with mock.patch.object(env, "is_ytdlp_available", return_value=False):
+            self.assertFalse(env.is_youtube_comments_available({"SCRAPECREATORS_API_KEY": "k"}))
+
+    def test_on_with_include_sources(self):
+        from lib import env
+        cfg = {"SCRAPECREATORS_API_KEY": "k", "INCLUDE_SOURCES": "youtube_comments"}
+        with mock.patch.object(env, "is_ytdlp_available", return_value=False):
+            self.assertTrue(env.is_youtube_comments_available(cfg))
 
     def test_unavailable_without_key(self):
+        """SC path: no key and no yt-dlp means no comments at all."""
         from lib import env
-        self.assertFalse(env.is_youtube_comments_available({}))
-
-    def test_exclude_sources_suppresses(self):
-        from lib import env
-        cfg = {"SCRAPECREATORS_API_KEY": "k", "EXCLUDE_SOURCES": "youtube_comments"}
-        self.assertFalse(env.is_youtube_comments_available(cfg))
+        with mock.patch.object(env, "is_ytdlp_available", return_value=False):
+            self.assertFalse(env.is_youtube_comments_available({"INCLUDE_SOURCES": "youtube_comments"}))
 
     def test_tiktok_comments_still_opt_in(self):
         """Regression: TikTok comments must STILL require INCLUDE_SOURCES."""

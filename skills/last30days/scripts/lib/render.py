@@ -4,11 +4,22 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 from collections import Counter
 from datetime import date
 from urllib.parse import urlparse
 
-from . import dates, relevance, schema, signals, skill_meta
+from . import (
+    dates,
+    health,
+    hiring_signals,
+    library_index,
+    registers,
+    relevance,
+    schema,
+    signals,
+    skill_meta,
+)
 
 
 def _skill_version() -> str:
@@ -61,17 +72,147 @@ def _render_badge() -> list[str]:
         "",
     ]
 
+
+def _ordinal(count: int) -> str:
+    """1 -> 1st, 2 -> 2nd, 3 -> 3rd, 11-13 -> th (Pipeline card line)."""
+    if 10 <= count % 100 <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(count % 10, "th")
+    return f"{count}{suffix}"
+
+
+def _format_discovery_engagement(
+    engagement: dict[str, dict[str, float | int]],
+) -> str:
+    parts: list[str] = []
+    for source, metrics in engagement.items():
+        metric_parts = [
+            f"{field.replace('_', ' ')} {value:,.0f}"
+            for field, value in metrics.items()
+            if value
+        ]
+        if metric_parts:
+            parts.append(f"{SOURCE_LABELS.get(source, source.title())}: {', '.join(metric_parts)}")
+    return " · ".join(parts) or "No native engagement counters reported"
+
+
+def render_discovery(report: schema.DiscoveryReport) -> str:
+    """Render a compact topic-per-section discovery brief."""
+    title = (
+        f"# Trending discovery: {report.domain}"
+        if report.domain
+        else "# Trending now"
+    )
+    lines = [
+        *_render_badge(),
+        title,
+        "",
+        f"Window: {report.range_from} to {report.range_to}",
+        f"Feeds: {', '.join(report.plan.sources)}",
+    ]
+    if report.plan.subreddits:
+        lines.append("Communities: " + ", ".join(f"r/{sub}" for sub in report.plan.subreddits))
+    lines.append("")
+
+    if not report.topics:
+        if report.outcome == "nothing-solid":
+            lines.extend([
+                "**Nothing solid this window.** No topic cleared the confidence "
+                "floor - not enough cross-source confirmation or engagement to "
+                "call anything a trend, and ranked noise would be worse than an "
+                "honest empty result.",
+                "",
+            ])
+            if report.weak_signal:
+                lines.extend([
+                    f"Closest weak signal: {report.weak_signal} (sub-floor; "
+                    "single-source or too little engagement).",
+                    "",
+                ])
+        else:
+            lines.extend(["No trending topic clusters survived this sweep.", ""])
+    for topic in report.topics:
+        momentum = "New this week" if topic.momentum == "new-this-week" else "Building"
+        confirmation = (
+            f" · confirmed across {topic.corroboration_count} sources"
+            if topic.corroboration_count >= 2 else ""
+        )
+        lines.extend([
+            f"## {topic.rank}. {topic.name}",
+            "",
+            f"**Momentum:** {momentum} · velocity {topic.velocity_score:,.2f}{confirmation}",
+            "",
+            topic.why_spiking,
+            "",
+        ])
+        if topic.top_comment:
+            lines.extend([
+                f"**Community voice:** {topic.top_comment}",
+                "",
+            ])
+        if topic.podcast_angle:
+            lines.extend([
+                f"**Podcast angle:** {topic.podcast_angle}",
+                "",
+            ])
+        if topic.x_article_angle:
+            lines.extend([
+                f"**X article angle:** {topic.x_article_angle}",
+                "",
+            ])
+        pipeline_notes: list[str] = []
+        if topic.previously_surfaced_count > 0:
+            # previously_surfaced_count is PRIOR appearances, so this
+            # appearance is the (count + 1)-th. The queue is all-time.
+            pipeline_notes.append(
+                f"surfaced {_ordinal(topic.previously_surfaced_count + 1)} time"
+            )
+        if topic.covered:
+            # last_surfaced is the last surfacing date, not the covered date,
+            # so no date is rendered here.
+            pipeline_notes.append("marked covered")
+        if pipeline_notes:
+            lines.extend([
+                f"**Pipeline:** {', '.join(pipeline_notes)}",
+                "",
+            ])
+        lines.extend([
+            f"**Evidence:** {_format_discovery_engagement(topic.engagement_by_source)}",
+            "",
+            f"**Research next:** `{topic.command}`",
+            "",
+        ])
+
+    if report.warnings:
+        lines.extend(["### Coverage notes", ""])
+        lines.extend(f"- {warning}" for warning in report.warnings)
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
 SOURCE_LABELS = {
+    "reddit": "Reddit",
+    "youtube": "YouTube",
+    "tiktok": "TikTok",
+    "instagram": "Instagram",
     "grounding": "Web",
     "hackernews": "Hacker News",
     "truthsocial": "Truth Social",
+    "linkedin": "LinkedIn",
     "xiaohongshu": "Xiaohongshu",
     "x": "X",
     "github": "GitHub",
     "digg": "Digg",
+    "arxiv": "arXiv",
+    "techmeme": "Techmeme",
+    "trustpilot": "Trustpilot",
     "perplexity": "Perplexity",
     "jobs": "Jobs",
+    "corpus": "Your files",
 }
+
+PRIVATE_CORPUS_START = "<!-- LAST30DAYS_PRIVATE_CORPUS_START -->"
+PRIVATE_CORPUS_END = "<!-- LAST30DAYS_PRIVATE_CORPUS_END -->"
 
 
 # vote_weight = max points a fully on-topic, max-upvoted top comment can add to
@@ -106,7 +247,443 @@ def _assistant_safety_lines() -> list[str]:
     ]
 
 
-def render_compact(report: schema.Report, cluster_limit: int = 8, fun_level: str = "medium", save_path: str | None = None) -> str:
+def _render_drill_context(report: schema.Report) -> list[str]:
+    context = report.artifacts.get("drill_context") or {}
+    if not report.drill_of or not context:
+        return []
+    titles = context.get("cluster_titles") or [report.drill_of]
+    sources = context.get("sources") or []
+    source_text = ", ".join(_source_label(source) for source in sources) or "none"
+    original = context.get("original_summary") or "No cached summary was available."
+    return [
+        "## Drill Follow-up",
+        "",
+        f"- Target: {context.get('target') or report.drill_of}",
+        f"- Matched: {', '.join(titles)}",
+        "",
+        "### Original",
+        "",
+        str(original),
+        "",
+        "### Deeper",
+        "",
+        f"- {int(context.get('new_items') or 0)} new items after dedupe",
+        f"- Re-researched sources: {source_text}",
+    ]
+
+
+def _render_library_context(report: schema.Report) -> list[str]:
+    if not report.library_context:
+        return []
+    lines = [
+        library_index.LIBRARY_CONTEXT_START,
+        "## From your library",
+        "",
+        "_Prior saved runs on this topic from your local research library "
+        "(historical context, not fresh evidence; set "
+        "LAST30DAYS_LIBRARY_CONTEXT=off to hide)._",
+        "",
+    ]
+    for item in report.library_context:
+        detail = _truncate(item.summary or item.headline, 220)
+        lines.append(
+            f"- You researched **{item.topic}** on {item.published_date} - "
+            f"key finding then: {detail}"
+        )
+    lines.append(library_index.LIBRARY_CONTEXT_END)
+    return lines
+
+
+def render_library_search(
+    query: str,
+    matches: list[library_index.LibrarySearchMatch],
+) -> str:
+    """Render dated FTS matches grouped by the topic run that produced them."""
+    if not matches:
+        return (
+            f"# Library search: {query}\n\n"
+            "No saved briefs or store sightings matched this query.\n"
+        )
+    groups: dict[tuple[str, date], list[library_index.LibrarySearchMatch]] = {}
+    for match in matches:
+        groups.setdefault(match.run_key, []).append(match)
+    lines = [
+        f"# Library search: {query}",
+        "",
+        _AI_SAFETY_NOTE,
+        "",
+        f"Found {len(matches)} match(es) across {len(groups)} topic run(s).",
+        "",
+    ]
+    for (topic, published), run_matches in groups.items():
+        lines.extend([f"## {topic} - {published.isoformat()}", ""])
+        for match in run_matches:
+            label = "Saved brief" if match.source_kind == "brief" else "Store sighting"
+            engagement = ""
+            if match.engagement is not None:
+                engagement = f"; {_format_library_engagement(match.engagement)} engagement"
+            lines.append(f"- **{label}:** {match.headline}{engagement}")
+            if match.snippet and match.snippet != match.headline:
+                lines.append(f"  {match.snippet}")
+            location = match.url or match.source_path
+            if location:
+                lines.append(f"  Source: {location}")
+        lines.append("")
+    return "\n".join(lines).strip() + "\n"
+
+
+def _format_library_engagement(value: float) -> str:
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:.1f}M"
+    if value >= 1_000:
+        return f"{value / 1_000:.1f}K"
+    return f"{value:g}"
+
+
+def _qualifying_representative_ids(
+    cluster: schema.Cluster,
+    candidate_by_id: dict[str, schema.Candidate],
+    *,
+    limit: int | None = None,
+    fallback_limit: int = 1,
+) -> list[str]:
+    """Keep qualifying MMR representatives, or promote a conservative fallback."""
+    representative_ids = [
+        candidate_id
+        for candidate_id in cluster.representative_ids
+        if candidate_id in candidate_by_id
+        and _best_take_relevance_ok(candidate_by_id[candidate_id])
+    ]
+    if not representative_ids:
+        representative_ids = [
+            candidate_id
+            for candidate_id in cluster.candidate_ids
+            if candidate_id in candidate_by_id
+            and _best_take_relevance_ok(candidate_by_id[candidate_id])
+        ][:fallback_limit]
+    return representative_ids[:limit] if limit is not None else representative_ids
+
+
+def _render_ranked_clusters(
+    report: schema.Report,
+    clusters: list[schema.Cluster],
+) -> list[str]:
+    lines = ["## Ranked Evidence Clusters", ""]
+    candidate_by_id = {
+        candidate.candidate_id: candidate for candidate in report.ranked_candidates
+    }
+    solid_clusters = _clusters_clearing_relevance_floor(report, clusters)
+    if clusters and not solid_clusters:
+        lines.extend([
+            "**Nothing solid this window.**",
+            "",
+            "No recent evidence cluster cleared the relevance floor. "
+            "Do not infer findings or quote community comments from this run.",
+            "",
+        ])
+    for index, cluster in enumerate(solid_clusters, start=1):
+        lines.append(
+            f"### {index}. {cluster.title} "
+            f"(score {cluster.score:.0f}, {len(cluster.candidate_ids)} "
+            f"item{'s' if len(cluster.candidate_ids) != 1 else ''}, "
+            f"sources: {', '.join(_source_label(source) for source in cluster.sources)})"
+        )
+        if cluster.uncertainty:
+            lines.append(f"- Uncertainty: {cluster.uncertainty}")
+        representative_ids = _qualifying_representative_ids(
+            cluster,
+            candidate_by_id,
+        )
+        for rep_index, candidate_id in enumerate(representative_ids, start=1):
+            candidate = candidate_by_id.get(candidate_id)
+            if not candidate:
+                continue
+            lines.extend(_render_candidate(candidate, prefix=f"{rep_index}.", report=report))
+        lines.append("")
+    return lines
+
+
+def _clusters_clearing_relevance_floor(
+    report: schema.Report,
+    clusters: list[schema.Cluster],
+) -> list[schema.Cluster]:
+    """Return visible clusters with positive, non-entity-miss evidence.
+
+    A zero-score cluster is diagnostic retrieval residue rather than evidence.
+    Likewise, a positive cluster with known members but no qualifying member
+    must not be promoted by engagement into the synthesis. Every cluster member
+    is considered because MMR representatives can omit valid evidence. Missing
+    member records are not treated as misses: score remains the only signal
+    available when no member record is present.
+    """
+    candidate_by_id = {
+        candidate.candidate_id: candidate for candidate in report.ranked_candidates
+    }
+    solid: list[schema.Cluster] = []
+    for cluster in clusters:
+        if cluster.score <= 0:
+            continue
+        members = [
+            candidate_by_id[candidate_id]
+            for candidate_id in cluster.candidate_ids
+            if candidate_id in candidate_by_id
+        ]
+        if members and not any(_best_take_relevance_ok(candidate) for candidate in members):
+            continue
+        solid.append(cluster)
+    return solid
+
+
+def _candidates_in_clusters(
+    report: schema.Report,
+    clusters: list[schema.Cluster],
+) -> list[schema.Candidate]:
+    """Return ranked candidates belonging to the supplied visible clusters."""
+    candidate_ids = {
+        candidate_id
+        for cluster in clusters
+        for candidate_id in cluster.candidate_ids
+    }
+    return [
+        candidate
+        for candidate in report.ranked_candidates
+        if candidate.candidate_id in candidate_ids
+    ]
+
+
+def _candidates_for_auxiliary_sections(
+    report: schema.Report,
+    requested_clusters: list[schema.Cluster],
+    visible_clusters: list[schema.Cluster],
+) -> list[schema.Candidate]:
+    """Exclude rejected cluster members while preserving unclustered evidence."""
+    if requested_clusters and not visible_clusters:
+        return []
+    clustered_ids = {
+        candidate_id
+        for cluster in report.clusters
+        for candidate_id in cluster.candidate_ids
+    }
+    visible_ids = {
+        candidate_id
+        for cluster in visible_clusters
+        for candidate_id in cluster.candidate_ids
+    }
+    return [
+        candidate
+        for candidate in report.ranked_candidates
+        if candidate.candidate_id not in clustered_ids
+        or candidate.candidate_id in visible_ids
+    ]
+
+
+def _visible_clusters_fail_relevance_floor(
+    report: schema.Report,
+    clusters: list[schema.Cluster],
+) -> bool:
+    """Whether a non-empty visible cluster set contains no usable evidence."""
+    return bool(clusters) and not _clusters_clearing_relevance_floor(report, clusters)
+
+
+def _render_corpus_section(report: schema.Report, limit: int = 8) -> list[str]:
+    """Render private local evidence in one removable, clearly badged block."""
+    candidates = [
+        candidate
+        for candidate in report.ranked_candidates
+        if candidate.source == "corpus"
+    ][:limit]
+    if not candidates:
+        return []
+    lines = [
+        PRIVATE_CORPUS_START,
+        "## From your files",
+        "",
+        "> 🔒 **LOCAL ONLY** - excluded from hosted publishing and agent JSON unless explicitly opted in.",
+        "",
+    ]
+    for candidate in candidates:
+        primary = schema.candidate_primary_item(candidate)
+        path = str((primary.metadata if primary else {}).get("relative_path") or "")
+        published = primary.published_at if primary else None
+        detail = f"modified {published}" if published else "modification date unknown"
+        lines.append(
+            f"- **{_defang_corpus_sentinels(candidate.title)}** "
+            f"({detail}, relevance {candidate.final_score:.0f})"
+        )
+        if path:
+            lines.append(f"  - File: `{_defang_corpus_sentinels(path)}`")
+        if candidate.snippet:
+            lines.append(f"  - {_defang_corpus_sentinels(_truncate(candidate.snippet, 300))}")
+    lines.append(PRIVATE_CORPUS_END)
+    return lines
+
+
+def _defang_corpus_sentinels(value: str) -> str:
+    """Source content must not be able to terminate the private-block markers.
+
+    A note containing the literal end marker would otherwise close the block
+    early, leaving later corpus snippets in publishable output.
+    """
+    return value.replace("LAST30DAYS_PRIVATE_CORPUS", "LAST30DAYS_PRIVATE-CORPUS")
+
+
+_FRESHNESS_PRIORITY = {
+    "contradicted": 0,
+    "stale": 1,
+    "unsupported": 2,
+    "current": 3,
+}
+
+
+def _candidate_freshness_flag(report: schema.Report, candidate_id: str) -> str:
+    states = {
+        verdict.verdict
+        for verdict in report.freshness_verdicts
+        if verdict.candidate_id == candidate_id
+    }
+    if not states:
+        return ""
+    ordered = sorted(states, key=lambda state: _FRESHNESS_PRIORITY[state])
+    return " [freshness:" + ",".join(ordered) + "]"
+
+
+def _render_freshness_verdicts(report: schema.Report) -> list[str]:
+    if not report.freshness_verdicts:
+        return []
+    lines = [
+        "## Freshness Verification",
+        "",
+        "| Verdict | Claim | Evidence | Checked |",
+        "| --- | --- | --- | --- |",
+    ]
+    for verdict in report.freshness_verdicts:
+        claim = verdict.claim.replace("|", "\\|")
+        if verdict.detail:
+            # The verifier's detail carries the formatted movement for stale
+            # rows and the reason a claim could not be re-checked otherwise.
+            claim += f" ({verdict.detail.replace('|', chr(92) + '|')})"
+        evidence_label = verdict.evidence_timestamp or verdict.source_timestamp or "source"
+        evidence = (
+            f"[{evidence_label}]({verdict.evidence_url})"
+            if verdict.evidence_url
+            else evidence_label
+        )
+        lines.append(
+            f"| **{verdict.verdict}** | {claim} | {evidence} | {verdict.checked_at} |"
+        )
+    return lines
+
+
+def _clusters_for_register(
+    report: schema.Report,
+    audience: registers.AudienceRegister,
+    fallback_limit: int,
+) -> list[schema.Cluster]:
+    """Apply a preset's source emphasis without mutating pipeline rankings."""
+
+    clusters = list(report.clusters)
+    if audience.emphasis_weights:
+        clusters.sort(
+            key=lambda cluster: -cluster.score
+            * max(
+                (audience.emphasis_for(source) for source in cluster.sources),
+                default=1.0,
+            )
+        )
+    return clusters[: audience.budget_for("clusters", fallback_limit)]
+
+
+def _render_registered_sections(
+    report: schema.Report,
+    audience: registers.AudienceRegister,
+    fun_params: dict[str, float | int],
+    cluster_limit: int,
+    *,
+    include_source_diagnostics: bool = True,
+) -> list[str]:
+    """Render one audience preset's ordered, budgeted evidence sections."""
+
+    visible_clusters = _clusters_for_register(report, audience, cluster_limit)
+    solid_clusters = _clusters_clearing_relevance_floor(report, visible_clusters)
+    visible_candidates = _candidates_for_auxiliary_sections(
+        report,
+        visible_clusters,
+        solid_clusters,
+    )
+    no_solid_evidence = bool(visible_clusters) and not solid_clusters
+    if no_solid_evidence:
+        best_takes: list[str] = []
+        top_comments: list[str] = []
+    else:
+        best_takes = _render_best_takes(
+            visible_candidates,
+            limit=audience.budget_for("best_takes", int(fun_params["limit"])),
+            threshold=float(fun_params["threshold"]),
+            vote_weight=float(fun_params.get("vote_weight", 18.0)),
+            # The preset's source emphasis must reach the lead section's own
+            # ranking: a creator register surfaces TikTok/IG/YouTube takes ahead
+            # of equally-rated HN or GitHub ones.
+            source_weight=(audience.emphasis_for if audience.emphasis_weights else None),
+        )
+        if not best_takes:
+            best_takes = ["## Best Takes", "", "- No qualifying takes surfaced in this run."]
+
+        top_comments = _render_top_comments(
+            report,
+            limit=audience.budget_for("top_comments", 8),
+            candidates=visible_candidates,
+        )
+        if not top_comments:
+            top_comments = [
+                "## Top Community Comments",
+                "",
+                "- No qualifying community comments surfaced in this run.",
+            ]
+
+    sections = {
+        "hiring_signals": (
+            []
+            if no_solid_evidence
+            else _render_hiring_signals(
+                report,
+                candidates=None if not visible_clusters else visible_candidates,
+            )
+        ),
+        "clusters": _render_ranked_clusters(
+            report,
+            visible_clusters,
+        ),
+        "stats": _render_stats(report),
+        "best_takes": best_takes,
+        "top_comments": top_comments,
+        "source_outcomes": _render_source_outcome_note(report),
+        "source_coverage": _render_source_coverage(report),
+    }
+    lines: list[str] = []
+    for section_name in audience.section_order:
+        if not include_source_diagnostics and section_name in {
+            "source_outcomes",
+            "source_coverage",
+        }:
+            continue
+        block = sections[section_name]
+        if not block:
+            continue
+        if lines and lines[-1] != "":
+            lines.append("")
+        lines.extend(block)
+    return lines
+
+
+def render_compact(
+    report: schema.Report,
+    cluster_limit: int = 8,
+    fun_level: str = "medium",
+    save_path: str | None = None,
+    register: str = "default",
+) -> str:
+    audience = registers.get_register(register)
+    evidence_report = schema.without_sources(report, {"corpus"})
     non_empty = [s for s, items in sorted(report.items_by_source.items()) if items]
     lines = [
         *_render_badge(),
@@ -117,6 +694,12 @@ def render_compact(report: schema.Report, cluster_limit: int = 8, fun_level: str
         f"- Sources: {len(non_empty)} active ({', '.join(_source_label(s) for s in non_empty)})" if non_empty else "- Sources: none",
         "",
     ]
+    drill_context = _render_drill_context(report)
+    if drill_context:
+        lines.extend([*drill_context, ""])
+    library_context = _render_library_context(report)
+    if library_context:
+        lines.extend([*library_context, ""])
 
     freshness_warning = _assess_data_freshness(report)
     if freshness_warning:
@@ -149,43 +732,70 @@ def render_compact(report: schema.Report, cluster_limit: int = 8, fun_level: str
     # block below) vs "synthesize from" (this block).
     lines.append("<!-- EVIDENCE FOR SYNTHESIS: read this, do not emit verbatim. Transform into `What I learned:` prose per LAW 2. -->")
     lines.append("")
-    hiring_block = _render_hiring_signals(report)
-    if hiring_block:
+    visible_clusters = evidence_report.clusters[:cluster_limit]
+    solid_clusters = _clusters_clearing_relevance_floor(
+        evidence_report,
+        visible_clusters,
+    )
+    visible_candidates = _candidates_for_auxiliary_sections(
+        evidence_report,
+        visible_clusters,
+        solid_clusters,
+    )
+    no_solid_evidence = bool(visible_clusters) and not solid_clusters
+    hiring_block = (
+        []
+        if no_solid_evidence
+        else _render_hiring_signals(
+            evidence_report,
+            candidates=None if not visible_clusters else visible_candidates,
+        )
+    )
+    if hiring_block and audience.name in {"default", "eli5"}:
         lines.extend(hiring_block)
         lines.append("")
-    lines.append("## Ranked Evidence Clusters")
-    lines.append("")
-    candidate_by_id = {candidate.candidate_id: candidate for candidate in report.ranked_candidates}
-    for index, cluster in enumerate(report.clusters[:cluster_limit], start=1):
-        lines.append(
-            f"### {index}. {cluster.title} "
-            f"(score {cluster.score:.0f}, {len(cluster.candidate_ids)} item{'s' if len(cluster.candidate_ids) != 1 else ''}, "
-            f"sources: {', '.join(_source_label(source) for source in cluster.sources)})"
-        )
-        if cluster.uncertainty:
-            lines.append(f"- Uncertainty: {cluster.uncertainty}")
-        for rep_index, candidate_id in enumerate(cluster.representative_ids, start=1):
-            candidate = candidate_by_id.get(candidate_id)
-            if not candidate:
-                continue
-            lines.extend(_render_candidate(candidate, prefix=f"{rep_index}."))
-        lines.append("")
-
-    lines.extend(_render_stats(report))
-
     fun_params = _FUN_LEVELS.get(fun_level, _FUN_LEVELS["medium"])
-    best_takes = _render_best_takes(report.ranked_candidates, limit=fun_params["limit"], threshold=fun_params["threshold"], vote_weight=fun_params.get("vote_weight", 18.0))
-    if best_takes:
-        lines.extend([""] + best_takes)
+    if audience.name in {"default", "eli5"}:
+        # Keep this legacy assembly byte-for-byte stable. ELI5 has always been
+        # a synthesis-only voice change, so it intentionally takes this path.
+        lines.extend(_render_ranked_clusters(evidence_report, visible_clusters))
+        lines.extend(_render_stats(evidence_report))
 
-    top_comments = _render_top_comments(report)
-    if top_comments:
-        lines.extend([""] + top_comments)
+        if not no_solid_evidence:
+            best_takes = _render_best_takes(
+                visible_candidates,
+                limit=fun_params["limit"],
+                threshold=fun_params["threshold"],
+                vote_weight=fun_params.get("vote_weight", 18.0),
+            )
+            if best_takes:
+                lines.extend([""] + best_takes)
 
-    lines.extend(_render_source_coverage(report))
+            top_comments = _render_top_comments(
+                evidence_report,
+                candidates=visible_candidates,
+            )
+            if top_comments:
+                lines.extend([""] + top_comments)
+
+        outcome_note = _render_source_outcome_note(report)
+        if outcome_note:
+            lines.extend([""] + outcome_note)
+
+        lines.extend(_render_source_coverage(report))
+    else:
+        lines.extend(_render_registered_sections(evidence_report, audience, fun_params, cluster_limit))
+    corpus_section = _render_corpus_section(report)
+    if corpus_section:
+        lines.extend(["", *corpus_section])
     # Close EVIDENCE FOR SYNTHESIS envelope before anything that passes through verbatim.
     lines.append("")
     lines.append("<!-- END EVIDENCE FOR SYNTHESIS -->")
+
+    freshness_verdicts = _render_freshness_verdicts(report)
+    if freshness_verdicts:
+        lines.append("")
+        lines.extend(freshness_verdicts)
 
     pre_research_warning = _render_pre_research_warning(report)
     if pre_research_warning:
@@ -214,6 +824,8 @@ def render_for_html(
     synthesis_md: str | None = None,
     *,
     save_path: str | None = None,
+    fun_level: str = "medium",
+    register: str = "default",
 ) -> str:
     """Render markdown intended for shareable HTML conversion.
 
@@ -223,20 +835,57 @@ def render_for_html(
     model-facing safety note, and evidence scratchpad emitted by
     render_compact().
 
-    When synthesis_md is None, the body is intentionally sparse: badge,
-    metadata, optional data quality note, and engine footer only.
+    With the default/eli5 register and no synthesis_md, the body is
+    intentionally sparse: badge, metadata, optional data quality note, and
+    engine footer only. Other named registers render their ordered evidence
+    sections so direct HTML output reflects the selected audience preset.
     """
+    audience = registers.get_register(register)
+    evidence_report = schema.without_sources(report, {"corpus"})
     lines = [
         *_render_badge(),
         *_render_html_metadata(report),
     ]
-    hiring_block = _render_hiring_signals(report)
+    drill_context = _render_drill_context(report)
+    if drill_context:
+        lines.extend(["", *drill_context])
+    html_clusters = _clusters_clearing_relevance_floor(
+        evidence_report,
+        evidence_report.clusters,
+    )
+    html_candidates = _candidates_for_auxiliary_sections(
+        evidence_report,
+        evidence_report.clusters,
+        html_clusters,
+    )
+    hiring_block = _render_hiring_signals(
+        evidence_report,
+        candidates=html_candidates if evidence_report.clusters else None,
+    )
     if synthesis_md:
         lines.extend(["", synthesis_md.strip()])
         if hiring_block and "## Hiring Signals" not in synthesis_md:
             lines.extend(["", *hiring_block])
-    elif hiring_block:
+    elif hiring_block and audience.name in {"default", "eli5"}:
         lines.extend(["", *hiring_block])
+    if not synthesis_md and audience.name not in {"default", "eli5"}:
+        fun_params = _FUN_LEVELS.get(fun_level, _FUN_LEVELS["medium"])
+        lines.extend([
+            "",
+            *_render_registered_sections(
+                evidence_report,
+                audience,
+                fun_params,
+                8,
+                include_source_diagnostics=False,
+            ),
+        ])
+    corpus_section = _render_corpus_section(report)
+    if corpus_section:
+        lines.extend(["", *corpus_section])
+    freshness_verdicts = _render_freshness_verdicts(report)
+    if freshness_verdicts:
+        lines.extend(["", *freshness_verdicts])
     # Data quality warnings are NOT rendered into the HTML artifact. The HTML
     # is meant to be shared (Slack, email, Notion); recipients haven't asked
     # for technical commentary about how the run was produced. Generators see
@@ -272,6 +921,13 @@ def render_for_html_comparison(
     ]
     if synthesis_md:
         lines.extend(["", synthesis_md.strip()])
+    for label, report in entity_reports:
+        freshness_verdicts = _render_freshness_verdicts(report)
+        if freshness_verdicts:
+            lines.extend(["", f"## {label}", "", *freshness_verdicts])
+        corpus_section = _render_corpus_section(report)
+        if corpus_section:
+            lines.extend(["", f"## {label}", "", *corpus_section])
     # Comparison data quality notes also go to stderr, not into the artifact.
     _append_html_footer(lines, main_report, save_path)
     return "\n".join(lines).strip() + "\n"
@@ -542,19 +1198,16 @@ def _render_degraded_run_warning(report: schema.Report) -> list[str]:
 
 
 def _parse_comparison_entities(topic: str) -> list[str] | None:
-    """Return list of entity names if topic is a comparison query, else None.
+    """Return entity names if topic is a comparison query, else None.
 
-    Splits on ` vs ` or ` versus ` (case-insensitive). Caps at 4 entities
-    for table readability. Returns None if only one entity or empty input.
+    Delegates to ``planner._comparison_entities`` so scaffold columns match
+    vs-routing (including `/`, trailing-context strip, and dedup).
     """
     if not topic:
         return None
-    import re
-    parts = re.split(r"\s+(?:vs\.?|versus)\s+", topic.strip(), flags=re.IGNORECASE)
-    parts = [p.strip() for p in parts if p.strip()]
-    if len(parts) < 2:
-        return None
-    return parts[:4]
+    from . import planner
+    entities = planner._comparison_entities(topic)
+    return entities if len(entities) >= 2 else None
 
 
 def _render_comparison_scaffold(topic: str) -> list[str]:
@@ -682,6 +1335,11 @@ def render_comparison_multi(
     lines.append("<!-- END EVIDENCE FOR SYNTHESIS -->")
     lines.append("")
 
+    for label, report in entity_reports:
+        freshness_verdicts = _render_freshness_verdicts(report)
+        if freshness_verdicts:
+            lines.extend([f"## {label}", "", *freshness_verdicts, ""])
+
     # Reuse the existing comparison scaffold by feeding it the synthesized
     # topic. _parse_comparison_entities splits on " vs " so the scaffold
     # picks up all N entities automatically.
@@ -754,17 +1412,34 @@ def _render_entity_evidence_block(
     fun_params: dict,
 ) -> list[str]:
     """Render one entity's clusters and best-takes inside the evidence envelope."""
-    candidate_by_id = {c.candidate_id: c for c in report.ranked_candidates}
+    evidence_report = schema.without_sources(report, {"corpus"})
+    candidate_by_id = {c.candidate_id: c for c in evidence_report.ranked_candidates}
+    requested_clusters = evidence_report.clusters[:cluster_limit]
+    visible_clusters = _clusters_clearing_relevance_floor(
+        evidence_report,
+        requested_clusters,
+    )
     out: list[str] = [f"## {label}", ""]
 
-    if not report.clusters:
+    if not evidence_report.clusters:
         out.append("(no significant discussion this month)")
         out.append("")
+        corpus_section = _render_corpus_section(report)
+        if corpus_section:
+            out.extend(corpus_section)
+            out.append("")
         return out
 
     out.append("### Ranked Evidence Clusters")
     out.append("")
-    for index, cluster in enumerate(report.clusters[:cluster_limit], start=1):
+    if requested_clusters and not visible_clusters:
+        out.extend([
+            "**Nothing solid this window.**",
+            "",
+            "No recent evidence cluster cleared the relevance floor.",
+            "",
+        ])
+    for index, cluster in enumerate(visible_clusters, start=1):
         out.append(
             f"#### {index}. {cluster.title} "
             f"(score {cluster.score:.0f}, {len(cluster.candidate_ids)} item"
@@ -773,21 +1448,35 @@ def _render_entity_evidence_block(
         )
         if cluster.uncertainty:
             out.append(f"- Uncertainty: {cluster.uncertainty}")
-        for rep_index, candidate_id in enumerate(cluster.representative_ids, start=1):
+        representative_ids = _qualifying_representative_ids(
+            cluster,
+            candidate_by_id,
+        )
+        for rep_index, candidate_id in enumerate(representative_ids, start=1):
             candidate = candidate_by_id.get(candidate_id)
             if not candidate:
                 continue
-            out.extend(_render_candidate(candidate, prefix=f"{rep_index}."))
+            out.extend(_render_candidate(candidate, prefix=f"{rep_index}.", report=evidence_report))
         out.append("")
 
+    comparison_candidates = _candidates_for_auxiliary_sections(
+        evidence_report,
+        requested_clusters,
+        visible_clusters,
+    )
     best_takes = _render_best_takes(
-        report.ranked_candidates,
+        comparison_candidates,
         limit=fun_params["limit"],
         threshold=fun_params["threshold"],
         vote_weight=fun_params.get("vote_weight", 18.0),
     )
     if best_takes:
         out.extend(best_takes)
+        out.append("")
+
+    corpus_section = _render_corpus_section(report)
+    if corpus_section:
+        out.extend(corpus_section)
         out.append("")
 
     return out
@@ -813,22 +1502,34 @@ def render_comparison_multi_context(
         lines.extend(resolved_block)
         lines.append("")
     for label, report in entity_reports:
+        evidence_report = schema.without_sources(report, {"corpus"})
+        requested_clusters = evidence_report.clusters[:cluster_limit]
+        visible_clusters = _clusters_clearing_relevance_floor(
+            evidence_report,
+            requested_clusters,
+        )
         lines.append(f"## {label}")
         lines.append(f"Intent: {report.query_plan.intent}")
-        if not report.clusters:
+        if not evidence_report.clusters:
             lines.append("- (no significant discussion this month)")
+        elif not visible_clusters:
+            lines.append("- Nothing solid this window.")
         else:
-            for cluster in report.clusters[:cluster_limit]:
+            for cluster in visible_clusters:
                 lines.append(
                     f"- {cluster.title} "
                     f"[{', '.join(_source_label(s) for s in cluster.sources)}]"
                 )
+        corpus_section = _render_corpus_section(report)
+        if corpus_section:
+            lines.extend(["", *corpus_section])
         lines.append("")
     return "\n".join(lines).strip() + "\n"
 
 
 def render_full(report: schema.Report) -> str:
     """Full data dump: ALL clusters + ALL items by source. For saved files and debugging."""
+    evidence_report = schema.without_sources(report, {"corpus"})
     # Start with the same header as compact
     non_empty = [s for s, items in sorted(report.items_by_source.items()) if items]
     lines = [
@@ -845,6 +1546,10 @@ def render_full(report: schema.Report) -> str:
         lines.extend(f"- {warning}" for warning in report.warnings)
         lines.append("")
 
+    library_context = _render_library_context(report)
+    if library_context:
+        lines.extend([*library_context, ""])
+
     # When this Report is a per-entity sub-run from vs-mode / --competitors,
     # include the single-row Resolved Entities block so the saved file is
     # self-describing. The artifact is populated by last30days.py's
@@ -857,27 +1562,20 @@ def render_full(report: schema.Report) -> str:
             lines.append("")
 
     # ALL clusters (no limit)
-    lines.append("## Ranked Evidence Clusters")
-    lines.append("")
-    candidate_by_id = {c.candidate_id: c for c in report.ranked_candidates}
-    for index, cluster in enumerate(report.clusters, start=1):
-        lines.append(
-            f"### {index}. {cluster.title} "
-            f"(score {cluster.score:.0f}, {len(cluster.candidate_ids)} item{'s' if len(cluster.candidate_ids) != 1 else ''}, "
-            f"sources: {', '.join(_source_label(s) for s in cluster.sources)})"
-        )
-        if cluster.uncertainty:
-            lines.append(f"- Uncertainty: {cluster.uncertainty}")
-        for rep_index, cid in enumerate(cluster.representative_ids, start=1):
-            candidate = candidate_by_id.get(cid)
-            if not candidate:
-                continue
-            lines.extend(_render_candidate(candidate, prefix=f"{rep_index}."))
-        lines.append("")
+    lines.extend(_render_ranked_clusters(evidence_report, evidence_report.clusters))
 
     fun_params = _FUN_LEVELS["medium"]
+    full_clusters = _clusters_clearing_relevance_floor(
+        evidence_report,
+        evidence_report.clusters,
+    )
+    full_candidates = _candidates_for_auxiliary_sections(
+        evidence_report,
+        evidence_report.clusters,
+        full_clusters,
+    )
     best_takes = _render_best_takes(
-        report.ranked_candidates,
+        full_candidates,
         limit=fun_params["limit"],
         threshold=fun_params["threshold"],
         vote_weight=fun_params["vote_weight"],
@@ -892,7 +1590,7 @@ def render_full(report: schema.Report) -> str:
     source_order = ["reddit", "x", "youtube", "tiktok", "instagram", "threads", "pinterest",
                     "hackernews", "bluesky", "truthsocial", "polymarket", "grounding", "xiaohongshu", "github", "digg", "perplexity", "jobs"]
     for source in source_order:
-        items = report.items_by_source.get(source, [])
+        items = evidence_report.items_by_source.get(source, [])
         if not items:
             continue
         lines.append(f"### {_source_label(source)} ({len(items)} items)")
@@ -906,16 +1604,21 @@ def render_full(report: schema.Report) -> str:
             if item.container:
                 lines.append(f"  *{item.container}*")
             if item.snippet:
-                lines.append(f"  {item.snippet[:500]}")
+                lines.append(
+                    f"  {_format_untrusted_evidence(item.snippet, 500, continuation_indent='  ')}"
+                )
             # Top comments for Reddit, YouTube, TikTok, HackerNews.
             top_comments = item.metadata.get("top_comments", [])
             if top_comments and isinstance(top_comments[0], dict):
                 vote_label = _vote_label_for(item.source)
                 for tc in top_comments[:3]:
-                    excerpt = tc.get("excerpt", tc.get("text", ""))[:200]
+                    excerpt = tc.get("excerpt", tc.get("text", ""))
                     tc_score = tc.get("score", "")
                     attribution = _comment_attribution(item.source, tc.get("author"))
-                    lines.append(f"  Top comment {attribution} ({tc_score} {vote_label}): {excerpt}")
+                    lines.append(
+                        f"  Top comment {attribution} ({tc_score} {vote_label}): "
+                        f"{_format_untrusted_evidence(excerpt, 200, continuation_indent='  ')}"
+                    )
             # Digg: inline X-post quotes attached to the cluster.
             for post in _digg_posts_for(item, limit=3):
                 lines.append(f"  > {_format_digg_quote(post)}")
@@ -924,18 +1627,24 @@ def render_full(report: schema.Report) -> str:
             if insights:
                 lines.append("  Insights:")
                 for ins in insights[:3]:
-                    lines.append(f"    - {ins[:200]}")
+                    lines.append(
+                        f"    - {_format_untrusted_evidence(ins, 200, continuation_indent='      ')}"
+                    )
             # Transcript highlights for YouTube
             highlights = item.metadata.get("transcript_highlights", [])
             if highlights:
                 lines.append("  Highlights (auto-generated transcript; may contain transcription errors):")
                 for hl in highlights[:5]:
-                    lines.append(f'    - "{hl[:200]}"')
+                    lines.append(
+                        f'    - "{_format_untrusted_evidence(hl, 200, continuation_indent="      ")}"'
+                    )
             # Full transcript snippet for YouTube
             transcript = item.metadata.get("transcript_snippet", "")
             if transcript and len(transcript) > 100:
                 lines.append(f"  <details><summary>Transcript ({len(transcript.split())} words; auto-generated — may contain transcription errors)</summary>")
-                lines.append(f"  {transcript[:5000]}")
+                lines.append(
+                    f"  {_format_untrusted_evidence(transcript, 5000, continuation_indent='  ')}"
+                )
                 lines.append("  </details>")
             # Polymarket outcome prices and market details
             outcome_prices = item.metadata.get("outcome_prices") or []
@@ -958,8 +1667,17 @@ def render_full(report: schema.Report) -> str:
                     lines.append(f"  Closes: {end_date}")
             lines.append("")
 
-    lines.extend(_render_stats(report))
-    lines.extend(_render_source_coverage(report))
+    corpus_section = _render_corpus_section(report)
+    if corpus_section:
+        lines.extend(corpus_section)
+        lines.append("")
+
+    freshness_verdicts = _render_freshness_verdicts(evidence_report)
+    if freshness_verdicts:
+        lines.extend(freshness_verdicts)
+        lines.append("")
+    lines.extend(_render_stats(evidence_report))
+    lines.extend(_render_source_coverage(evidence_report))
     return "\n".join(lines).strip() + "\n"
 
 
@@ -978,22 +1696,53 @@ def _format_item_engagement(item: schema.SourceItem) -> str:
 
 
 def render_context(report: schema.Report, cluster_limit: int = 6) -> str:
-    candidate_by_id = {candidate.candidate_id: candidate for candidate in report.ranked_candidates}
+    evidence_report = schema.without_sources(report, {"corpus"})
+    candidate_by_id = {candidate.candidate_id: candidate for candidate in evidence_report.ranked_candidates}
+    requested_clusters = evidence_report.clusters[:cluster_limit]
+    visible_clusters = _clusters_clearing_relevance_floor(
+        evidence_report,
+        requested_clusters,
+    )
+    no_solid_evidence = bool(requested_clusters) and not visible_clusters
     lines = [
         f"Topic: {report.topic}",
         f"Intent: {report.query_plan.intent}",
         _AI_SAFETY_NOTE,
     ]
+    drill_context = _render_drill_context(report)
+    if drill_context:
+        lines.extend(["", *drill_context])
+    library_context = _render_library_context(report)
+    if library_context:
+        lines.extend(["", *library_context])
     freshness_warning = _assess_data_freshness(report)
     if freshness_warning:
         lines.append(f"Freshness warning: {freshness_warning}")
-    hiring_block = _render_hiring_signals(report)
+    context_candidates = _candidates_for_auxiliary_sections(
+        report,
+        requested_clusters,
+        visible_clusters,
+    )
+    hiring_block = (
+        []
+        if no_solid_evidence
+        else _render_hiring_signals(
+            report,
+            candidates=context_candidates if requested_clusters else None,
+        )
+    )
     if hiring_block:
         lines.extend(["", *hiring_block, ""])
     lines.append("Top clusters:")
-    for cluster in report.clusters[:cluster_limit]:
+    if no_solid_evidence:
+        lines.append("- Nothing solid this window.")
+    for cluster in visible_clusters:
         lines.append(f"- {cluster.title} [{', '.join(_source_label(source) for source in cluster.sources)}]")
-        for candidate_id in cluster.representative_ids[:2]:
+        for candidate_id in _qualifying_representative_ids(
+            cluster,
+            candidate_by_id,
+            limit=2,
+        ):
             candidate = candidate_by_id.get(candidate_id)
             if not candidate:
                 continue
@@ -1005,10 +1754,22 @@ def render_context(report: schema.Report, cluster_limit: int = 6) -> str:
             ]
             lines.append(f"  - {' | '.join(detail_parts)}")
             if candidate.snippet:
-                lines.append(f"    Evidence: {_truncate(candidate.snippet, 180)}")
+                lines.append(
+                    f"    Evidence: "
+                    f"{_format_untrusted_evidence(candidate.snippet, 180, continuation_indent='      ')}"
+                )
+    corpus_section = _render_corpus_section(report)
+    if corpus_section:
+        lines.extend(["", *corpus_section])
     if report.warnings:
         lines.append("Warnings:")
         lines.extend(f"- {warning}" for warning in report.warnings)
+    if report.freshness_verdicts:
+        lines.append("Freshness verdicts:")
+        lines.extend(
+            f"- {verdict.verdict}: {verdict.claim} ({verdict.evidence_url or verdict.source_url})"
+            for verdict in report.freshness_verdicts
+        )
     return "\n".join(lines).strip() + "\n"
 
 
@@ -1020,6 +1781,7 @@ def render_brief(report: schema.Report, cluster_limit: int = 8) -> str:
     Audience Questions, and Source Clusters. Sections 2-4 are omitted when there
     is no matching data; Sections 1 and 5 always appear.
     """
+    evidence_report = schema.without_sources(report, {"corpus"})
     non_empty = [s for s, items in sorted(report.items_by_source.items()) if items]
     lines = [
         f"# Production Brief: {report.topic}",
@@ -1029,27 +1791,56 @@ def render_brief(report: schema.Report, cluster_limit: int = 8) -> str:
         f"- Sources: {len(non_empty)} active ({', '.join(_source_label(s) for s in non_empty)})" if non_empty else "- Sources: none",
         "",
     ]
+    drill_context = _render_drill_context(report)
+    if drill_context:
+        lines.extend([*drill_context, ""])
+    library_context = _render_library_context(report)
+    if library_context:
+        lines.extend([*library_context, ""])
 
     lines.append("## Ranked Storylines")
     lines.append("")
-    candidate_by_id = {c.candidate_id: c for c in report.ranked_candidates}
-    for i, cluster in enumerate(report.clusters[:cluster_limit], start=1):
+    candidate_by_id = {c.candidate_id: c for c in evidence_report.ranked_candidates}
+    requested_clusters = evidence_report.clusters[:cluster_limit]
+    visible_clusters = _clusters_clearing_relevance_floor(
+        evidence_report,
+        requested_clusters,
+    )
+    brief_candidates = _candidates_for_auxiliary_sections(
+        evidence_report,
+        requested_clusters,
+        visible_clusters,
+    )
+    qualifying_candidates = [
+        candidate
+        for candidate in brief_candidates
+        if _best_take_relevance_ok(candidate)
+    ]
+    if requested_clusters and not visible_clusters:
+        lines.extend(["**Nothing solid this window.**", ""])
+    for i, cluster in enumerate(visible_clusters, start=1):
         source_tags = ", ".join(_source_label(s) for s in cluster.sources)
         qualifier = f" [{cluster.uncertainty.replace('-', ' ')}]" if cluster.uncertainty else ""
         lines.append(f"### {i}. {cluster.title} (score {cluster.score:.0f}, {source_tags}){qualifier}")
-        for cid in cluster.representative_ids[:2]:
+        for cid in _qualifying_representative_ids(
+            cluster,
+            candidate_by_id,
+            limit=2,
+        ):
             candidate = candidate_by_id.get(cid)
             if not candidate:
                 continue
             if candidate.snippet:
-                lines.append(f"- {_truncate(candidate.snippet, 280)}")
+                lines.append(
+                    f"- {_format_untrusted_evidence(candidate.snippet, 280, continuation_indent='  ')}"
+                )
             explanation = _format_explanation(candidate)
             if explanation:
                 lines.append(f"  _Why: {explanation}_")
         lines.append("")
 
     hooks = sorted(
-        (c for c in report.ranked_candidates if c.fun_score is not None and c.fun_score >= 70),
+        (c for c in qualifying_candidates if c.fun_score is not None and c.fun_score >= 70),
         key=lambda c: -(c.fun_score or 0),
     )
     if hooks:
@@ -1077,7 +1868,7 @@ def render_brief(report: schema.Report, cluster_limit: int = 8) -> str:
             )
         lines.append("")
 
-    tensions = [c for c in report.clusters[:cluster_limit] if c.uncertainty]
+    tensions = [c for c in visible_clusters if c.uncertainty]
     if tensions:
         lines.append("## Topic Tensions")
         lines.append("")
@@ -1087,7 +1878,7 @@ def render_brief(report: schema.Report, cluster_limit: int = 8) -> str:
             lines.append(f"- **{cluster.title}** [{label}]: {source_tags}")
         lines.append("")
 
-    questions = _extract_audience_questions(report.ranked_candidates)
+    questions = _extract_audience_questions(qualifying_candidates)
     if questions:
         lines.append("## Audience Questions")
         lines.append("")
@@ -1097,10 +1888,20 @@ def render_brief(report: schema.Report, cluster_limit: int = 8) -> str:
 
     lines.append("## Source Clusters")
     lines.append("")
-    for cluster in report.clusters[:cluster_limit]:
+    for cluster in visible_clusters:
         source_tags = " + ".join(_source_label(s) for s in cluster.sources)
         lines.append(f"- **{cluster.title}**: {source_tags}")
     lines.append("")
+
+    corpus_section = _render_corpus_section(report)
+    if corpus_section:
+        lines.extend(corpus_section)
+        lines.append("")
+
+    freshness_verdicts = _render_freshness_verdicts(report)
+    if freshness_verdicts:
+        lines.extend(freshness_verdicts)
+        lines.append("")
 
     return "\n".join(lines).strip() + "\n"
 
@@ -1121,13 +1922,30 @@ def _extract_audience_questions(candidates: list[schema.Candidate]) -> list[str]
     return questions
 
 
-def _render_hiring_signals(report: schema.Report) -> list[str]:
+def _render_hiring_signals(
+    report: schema.Report,
+    *,
+    candidates: list[schema.Candidate] | None = None,
+) -> list[str]:
     summary = report.artifacts.get("hiring_signals")
     if not isinstance(summary, dict):
         return []
+    mode = summary.get("mode") or "standard"
+    if candidates is not None:
+        job_items: dict[str, schema.SourceItem] = {}
+        for candidate in candidates:
+            for item in candidate.source_items:
+                if item.source == "jobs":
+                    job_items[item.item_id] = item
+        if not job_items:
+            return []
+        summary = hiring_signals.analyze(
+            list(job_items.values()),
+            explicit=mode == "explicit",
+            topic=report.topic,
+        )
     signals = summary.get("signals") or []
     include = bool(summary.get("include"))
-    mode = summary.get("mode") or "standard"
     if not include and mode != "explicit":
         return []
 
@@ -1186,7 +2004,11 @@ def _render_hiring_signals(report: schema.Report) -> list[str]:
     return out
 
 
-def _render_candidate(candidate: schema.Candidate, prefix: str) -> list[str]:
+def _render_candidate(
+    candidate: schema.Candidate,
+    prefix: str,
+    report: schema.Report | None = None,
+) -> list[str]:
     primary = schema.candidate_primary_item(candidate)
     detail_parts = [
         _format_date(primary),
@@ -1204,7 +2026,8 @@ def _render_candidate(candidate: schema.Candidate, prefix: str) -> list[str]:
         detail_parts.append("interaction:→@" + ",@".join(interaction_targets[:2]))
     details = " | ".join(part for part in detail_parts if part)
     lines = [
-        f"{prefix} [{schema.candidate_source_label(candidate)}] {candidate.title}",
+        f"{prefix} [{schema.candidate_source_label(candidate)}] {candidate.title}"
+        + (_candidate_freshness_flag(report, candidate.candidate_id) if report else ""),
         f"   - {details}",
         f"   - URL: {candidate.url}",
     ]
@@ -1215,24 +2038,29 @@ def _render_candidate(candidate: schema.Candidate, prefix: str) -> list[str]:
     if explanation:
         lines.append(f"   - Why: {explanation}")
     if candidate.snippet:
-        lines.append(f"   - Evidence: {_truncate(candidate.snippet, 360)}")
+        lines.append(
+            f"   - Evidence: {_format_untrusted_evidence(candidate.snippet, 360)}"
+        )
     for tc in _top_comments_list(primary):
         excerpt = tc.get("excerpt") or tc.get("text") or ""
         score = tc.get("score", "")
         vote_label = _vote_label_for(primary.source) if primary else "upvotes"
         source = primary.source if primary else None
         attribution = _comment_attribution(source, tc.get("author"))
-        lines.append(f"   - {attribution} ({score} {vote_label}): {_truncate(excerpt.strip(), 240)}")
+        lines.append(
+            f"   - {attribution} ({score} {vote_label}): "
+            f"{_format_untrusted_evidence(excerpt.strip(), 240)}"
+        )
     for post in _digg_posts_for(primary):
         lines.append(f"   - {_format_digg_quote(post)}")
     insight = _comment_insight(primary)
     if insight:
-        lines.append(f"   - Insight: {_truncate(insight, 220)}")
+        lines.append(f"   - Insight: {_format_untrusted_evidence(insight, 220)}")
     highlights = _transcript_highlights(primary)
     if highlights:
         lines.append("   - Highlights (auto-generated transcript; may contain transcription errors):")
         for hl in highlights:
-            lines.append(f'     - "{_truncate(hl, 200)}"')
+            lines.append(f'     - "{_format_untrusted_evidence(hl, 200)}"')
     return lines
 
 
@@ -1346,8 +2174,14 @@ def _render_source_coverage(report: schema.Report) -> list[str]:
         "## Source Coverage",
         "",
     ]
-    for source, items in sorted(report.items_by_source.items()):
-        lines.append(f"- {_source_label(source)}: {len(items)} item{'s' if len(items) != 1 else ''}")
+    sources = sorted(set(report.items_by_source) | set(report.source_status))
+    for source in sources:
+        items = report.items_by_source.get(source, [])
+        line = f"- {_source_label(source)}: {len(items)} item{'s' if len(items) != 1 else ''}"
+        outcome = report.source_status.get(source)
+        if outcome and outcome.state != health.OK:
+            line += f" ({_format_outcome(outcome)})"
+        lines.append(line)
     if report.errors_by_source:
         lines.append("")
         lines.append("## Source Errors")
@@ -1355,6 +2189,47 @@ def _render_source_coverage(report: schema.Report) -> list[str]:
         for source, error in sorted(report.errors_by_source.items()):
             lines.append(f"- {_source_label(source)}: {error}")
     return lines
+
+
+def _render_source_outcome_note(report: schema.Report) -> list[str]:
+    """Tell the synthesizer that a failed source is not evidence of silence."""
+    affected = [
+        outcome
+        for outcome in report.source_status.values()
+        if outcome.state not in (health.OK, schema.NO_RESULTS)
+    ]
+    if not affected:
+        return []
+    summaries = "; ".join(
+        f"{_source_label(outcome.source)} {_format_outcome(outcome)}"
+        for outcome in sorted(affected, key=lambda item: item.source)
+    )
+    return [
+        "## Partial Coverage",
+        "",
+        f"> {summaries}.",
+        "> Do not interpret a failed source as no discussion on that source. "
+        "Synthesize only from available evidence; run `doctor` for fix prescriptions.",
+    ]
+
+
+def _format_outcome(outcome: schema.SourceOutcome) -> str:
+    detail = " ".join((outcome.detail or "").split())
+    if len(detail) > 140:
+        detail = detail[:137].rstrip() + "..."
+    state = outcome.state
+    if state == schema.PARTIAL:
+        noun = "item" if outcome.items_returned == 1 else "items"
+        summary = f"partial after {outcome.items_returned} {noun}"
+    elif state == schema.NO_RESULTS:
+        summary = "no results"
+    else:
+        summary = state
+    if detail:
+        summary += f": {detail}"
+    if outcome.fix_hint == "doctor":
+        summary += " (run doctor for fixes)"
+    return summary
 
 
 # Known publications for the Web line of the emoji-tree footer.
@@ -1486,12 +2361,17 @@ _FOOTER_SOURCES: list[tuple[str, str, str, str, list[tuple[str, str]]]] = [
     ("hackernews",  "🟡", "HN",           "story",    [("points", "points"), ("comments", "comments")]),
     ("bluesky",     "🦋", "Bluesky",      "post",     [("likes", "likes"), ("reposts", "reposts")]),
     ("truthsocial", "🇺🇸", "Truth Social", "post",     [("likes", "likes"), ("reposts", "reposts")]),
+    ("linkedin",    "👔", "LinkedIn",     "post",     [("likes", "likes"), ("comments", "comments")]),
     ("github",      "🐙", "GitHub",       "item",     [("stars", "stars"), ("merged_prs", "merged"), ("reactions", "reactions"), ("comments", "comments")]),
     ("digg",        "⛏️", "Digg",         "cluster",  [("postCount", "posts"), ("uniqueAuthors", "authors")]),
+    ("arxiv",       "📄", "arXiv",        "paper",    []),
+    ("techmeme",    "📰", "Techmeme",     "headline", []),
+    ("trustpilot",  "⭐", "Trustpilot",   "review",   [("reviews", "reviews")]),
     # Jobs must appear so a scoped --hiring-signals run (jobs-only) still emits
     # the LAW 5 footer; without it the footer was dropped entirely.
     ("jobs",        "💼", "Jobs",         "role",     []),
     ("perplexity",  "🧠", "Perplexity",   "result",    [("citations", "citations")]),
+    ("corpus",      "🔒", "Your files",   "file",      []),
 ]
 
 
@@ -1517,9 +2397,12 @@ def _footer_line_for_source(emoji: str, label: str, count: int, item_word: str, 
 
 
 def _build_source_footer_lines(report: schema.Report) -> list[str]:
-    """Return emoji-tree body lines (without tree characters) for each populated source.
+    """Return emoji-tree lines for populated sources only (>=1 item).
 
-    The caller adds the tree characters (├─ / └─) after assembling all lines.
+    Sources that returned zero items - clean NO_RESULTS or a failure - are
+    omitted; their outcome still surfaces in the ## Source Coverage /
+    ## Partial Coverage evidence blocks. The caller adds the tree characters
+    (├─ / └─) after assembling all lines.
     """
     out: list[str] = []
     for source_key, emoji, label, item_word, engagement_fields in _FOOTER_SOURCES:
@@ -1543,7 +2426,11 @@ def _build_source_footer_lines(report: schema.Report) -> list[str]:
             )
             parts.append(f"{with_transcripts}/{len(items)} with transcripts")
         stats = " │ ".join(parts)
-        out.append(_footer_line_for_source(emoji, label, len(items), item_word, stats))
+        line = _footer_line_for_source(emoji, label, len(items), item_word, stats)
+        outcome = report.source_status.get(source_key)
+        if outcome and outcome.state != health.OK:
+            line += f" │ ⚠ {_format_outcome(outcome)}"
+        out.append(line)
 
     # Polymarket (special: count + odds string from existing helper)
     polymarket_items = report.items_by_source.get("polymarket") or []
@@ -1554,9 +2441,13 @@ def _build_source_footer_lines(report: schema.Report) -> list[str]:
         count_str = f"{count:,}" if count >= 1000 else str(count)
         plural = "markets" if count != 1 else "market"
         if odds_str:
-            out.append(f"📊 Polymarket: {count_str} {plural} │ {odds_str}")
+            line = f"📊 Polymarket: {count_str} {plural} │ {odds_str}"
         else:
-            out.append(f"📊 Polymarket: {count_str} {plural}")
+            line = f"📊 Polymarket: {count_str} {plural}"
+        outcome = report.source_status.get("polymarket")
+        if outcome and outcome.state != health.OK:
+            line += f" │ ⚠ {_format_outcome(outcome)}"
+        out.append(line)
 
     # Web (sources from grounding)
     web_items = report.items_by_source.get("grounding") or []
@@ -1566,10 +2457,20 @@ def _build_source_footer_lines(report: schema.Report) -> list[str]:
         count_str = f"{count:,}" if count >= 1000 else str(count)
         plural = "pages" if count != 1 else "page"
         if names:
-            out.append(f"🌐 Web: {count_str} {plural} - {names}")
+            line = f"🌐 Web: {count_str} {plural} - {names}"
         else:
-            out.append(f"🌐 Web: {count_str} {plural}")
+            line = f"🌐 Web: {count_str} {plural}"
+        outcome = report.source_status.get("grounding")
+        if outcome and outcome.state != health.OK:
+            line += f" │ ⚠ {_format_outcome(outcome)}"
+        out.append(line)
 
+    # Only populated sources (>=1 item) get an emoji-tree line. A source that
+    # returned zero items - whether it completed cleanly (NO_RESULTS) or failed
+    # (rate-limited / unreachable / etc.) - is omitted from the user-facing
+    # footer. Its failure signal remains visible to synthesis in the
+    # ## Partial Coverage / ## Source Coverage evidence blocks, so nothing is
+    # silently lost; the conclusion surface just stays clean.
     return out
 
 
@@ -1611,12 +2512,12 @@ def _render_emoji_footer(report: schema.Report, save_path: str | None) -> list[s
     """Produce the deterministic magic footer block.
 
     Returns a list of markdown lines, including enclosing ``---`` separators.
-    Returns an empty list if no sources are populated.
+    Returns an empty list only when there is nothing to report - no populated
+    sources, no top voices, and no save path. When every source returned zero
+    items but a save path exists, the banner and the 'Raw results saved to' line
+    still render so the durable raw-file citation is never silently dropped.
     """
     source_lines = _build_source_footer_lines(report)
-    if not source_lines:
-        return []
-
     voices_line = _top_voices_footer_line(report)
     raw_line = f"📎 Raw results saved to {save_path}" if save_path else None
 
@@ -1626,6 +2527,9 @@ def _render_emoji_footer(report: schema.Report, save_path: str | None) -> list[s
         body.append(voices_line)
     if raw_line:
         body.append(raw_line)
+
+    if not body:
+        return []
 
     # Apply tree characters: ├─ for all but the last body line, └─ for the last.
     tree_lines: list[str] = []
@@ -1752,10 +2656,12 @@ ENGAGEMENT_DISPLAY: dict[str, list[tuple[str, str]]] = {
     "hackernews":   [("points", "pts"), ("comments", "cmt")],
     "bluesky":      [("likes", "likes"), ("reposts", "rt"), ("replies", "re")],
     "truthsocial":  [("likes", "likes"), ("reposts", "rt"), ("replies", "re")],
+    "linkedin":     [("likes", "likes"), ("comments", "cmt")],
     "polymarket":   [],
     "github":       [("stars", "stars"), ("merged_prs", "merged"), ("reactions", "react"), ("comments", "cmt")],
     "perplexity":   [("citations", "cite")],
     "digg":         [("postCount", "posts"), ("uniqueAuthors", "auth")],
+    "trustpilot":   [("reviews", "reviews")],
 }
 
 
@@ -1883,6 +2789,7 @@ _TOP_COMMENT_MIN_SCORE: dict[str, int] = {
     "reddit": 10,
     "youtube": 50,
     "tiktok": 500,
+    "instagram": 5,
     "hackernews": 5,
 }
 _TOP_COMMENT_VOTE_LABEL: dict[str, str] = {
@@ -1890,6 +2797,7 @@ _TOP_COMMENT_VOTE_LABEL: dict[str, str] = {
     "hackernews": "points",
     "youtube": "likes",
     "tiktok": "likes",
+    "instagram": "likes",
 }
 
 
@@ -2033,7 +2941,13 @@ def _effective_fun_score(candidate, vote_weight: float) -> float:
     return base + vote_weight * confidence * vote_signal
 
 
-def _render_best_takes(candidates, limit=5, threshold=70.0, vote_weight=_FUN_LEVELS["medium"]["vote_weight"]):
+def _render_best_takes(
+    candidates,
+    limit=5,
+    threshold=70.0,
+    vote_weight=_FUN_LEVELS["medium"]["vote_weight"],
+    source_weight=None,
+):
     eligible = [
         c for c in candidates
         if c.fun_score is not None
@@ -2041,8 +2955,15 @@ def _render_best_takes(candidates, limit=5, threshold=70.0, vote_weight=_FUN_LEV
         and _best_take_relevance_ok(c)
     ]
     scored = [(c, _effective_fun_score(c, vote_weight)) for c in eligible]
+    # Audience presets promote sources INSIDE the ranking (a pre-sort of the
+    # input is discarded by this sort): weight the ordering, not the
+    # threshold, so emphasis reorders takes without inventing eligibility.
+    rank_key = (
+        (lambda pair: -pair[1] * source_weight(pair[0].source))
+        if source_weight else (lambda pair: -pair[1])
+    )
     # Carry the effective score forward so the display loop doesn't recompute it.
-    gems = [(c, eff) for c, eff in sorted(scored, key=lambda pair: -pair[1]) if eff >= threshold]
+    gems = [(c, eff) for c, eff in sorted(scored, key=rank_key) if eff >= threshold]
     if len(gems) < 2:
         return []
     lines = ["## Best Takes", ""]
@@ -2067,11 +2988,19 @@ def _render_best_takes(candidates, limit=5, threshold=70.0, vote_weight=_FUN_LEV
         crowd_tag = " +crowd" if crowd_boost >= 5.0 else ""
         score_tag = f"(fun:{candidate.fun_score:.0f}{crowd_tag})"
         reason = f" -- {candidate.fun_explanation}" if candidate.fun_explanation and candidate.fun_explanation != "heuristic-fallback" else ""
-        lines.append(f'- "{_truncate(text, 280)}" -- {attribution} {score_tag}{reason}')
+        lines.append(
+            f'- "{_format_untrusted_evidence(text, 280, continuation_indent="  ")}" '
+            f"-- {attribution} {score_tag}{reason}"
+        )
     return lines
 
 
-def _render_top_comments(report, limit: int = 8) -> list[str]:
+def _render_top_comments(
+    report,
+    limit: int = 8,
+    *,
+    candidates: list[schema.Candidate] | None = None,
+) -> list[str]:
     """Vote-ranked community comments across ALL ranked candidates — not just the
     top-cluster representatives — surfaced into the EVIDENCE block so the reading
     model can weave the funniest/highest-engagement lines into the synthesis.
@@ -2086,20 +3015,27 @@ def _render_top_comments(report, limit: int = 8) -> list[str]:
     """
     seen: set[str] = set()
     scored: list[tuple[float, schema.Candidate, schema.SourceItem, dict, str]] = []
+    candidate_pool = report.ranked_candidates if candidates is None else candidates
     floor_candidates = [
-        cand for cand in report.ranked_candidates
-        if cand.local_relevance >= relevance.RELEVANCE_FLOOR
+        cand for cand in candidate_pool
+        if _best_take_relevance_ok(cand)
+        and (cand.local_relevance or 0.0) >= relevance.RELEVANCE_FLOOR
     ]
     apply_relevance_floor = len(floor_candidates) >= relevance.MIN_ON_TOPIC
-    for cand in report.ranked_candidates:
-        # Skip comments from off-topic threads only when enough candidates clear
-        # the floor; sparse niche topics should still surface their best comments.
-        if apply_relevance_floor and cand.local_relevance < relevance.RELEVANCE_FLOOR:
+    for cand in candidate_pool:
+        if not _best_take_relevance_ok(cand):
+            continue
+        # Skip comments from off-topic threads when enough candidates clear the
+        # floor; sparse niche topics still surface their best comments (#641).
+        if apply_relevance_floor and (cand.local_relevance or 0.0) < relevance.RELEVANCE_FLOOR:
             continue
         for item in cand.source_items:
-            # _top_comments_list applies the per-source min-score threshold and
-            # the 3-per-item cap, so trivial comments don't surface here either.
-            for tc in _top_comments_list(item):
+            # Pass min_score=0 here: the cross-platform list deliberately does
+            # NOT gate on the per-platform absolute floor, because a less-watched
+            # video's killer low-vote top comment is gold too. The 3-per-item cap
+            # still applies; cross-platform fairness is handled by the rank-based
+            # round-robin below, and the model makes the final quotable pick.
+            for tc in _top_comments_list(item, min_score=0):
                 if not isinstance(tc, dict):
                     continue
                 body = (tc.get("excerpt") or tc.get("text") or tc.get("body") or "").strip()
@@ -2112,19 +3048,41 @@ def _render_top_comments(report, limit: int = 8) -> list[str]:
                 # Blend vote strength (60%) with thread relevance (40%) so comments
                 # from on-topic threads rank above off-topic viral comments.
                 vote_strength = signals.normalized_comment_vote(cand.source, tc.get("score"))
-                strength = 0.6 * vote_strength + 0.4 * cand.local_relevance
+                strength = 0.6 * vote_strength + 0.4 * (cand.local_relevance or 0.0)
                 scored.append((strength, cand, item, tc, body))
     if len(scored) < 2:
         return []
-    scored.sort(key=lambda row: -row[0])
+    # Rank-based cross-platform diversity: group by platform, rank each
+    # platform's comments by within-platform vote strength, then interleave by
+    # rank -- every platform's #1, then every #2, then every #3, and so on. This
+    # makes the top-3-of-each-platform outrank the 4th-of-any and guarantees each
+    # platform's #1 a slot, instead of a global vote sort where one viral
+    # platform sweeps the list. Absolute vote counts are NOT compared across
+    # platforms (a less-watched video's killer 50-like comment is gold too);
+    # vote strength only orders comments *within* a platform and breaks ties
+    # among same-rank picks. The model still makes the final quotable pick.
+    by_source: dict[str, list] = {}
+    for row in scored:
+        by_source.setdefault(row[1].source, []).append(row)
+    for src_rows in by_source.values():
+        src_rows.sort(key=lambda row: -row[0])
+    ordered: list = []
+    deepest = max(len(rows) for rows in by_source.values())
+    for rank in range(deepest):
+        tier = [rows[rank] for rows in by_source.values() if len(rows) > rank]
+        tier.sort(key=lambda row: -row[0])  # among same-rank picks, strongest first
+        ordered.extend(tier)
     lines = ["## Top Community Comments", ""]
-    for _strength, cand, _item, tc, body in scored[:limit]:
+    for _strength, cand, _item, tc, body in ordered[:limit]:
         score = tc.get("score", "")
         vote_label = _vote_label_for(cand.source)
         attribution = _comment_attribution(cand.source, tc.get("author"))
         url = tc.get("url") or cand.url or ""
         url_part = f" — {url}" if url else ""
-        lines.append(f'- "{_truncate(body, 240)}" — {attribution} ({score} {vote_label}){url_part}')
+        lines.append(
+            f'- "{_format_untrusted_evidence(body, 240, continuation_indent="  ")}" '
+            f"— {attribution} ({score} {vote_label}){url_part}"
+        )
     return lines
 
 
@@ -2133,3 +3091,44 @@ def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 3].rstrip() + "..."
+
+
+_ATX_HEADING_PREFIX = re.compile(r"^(#{1,6})(\s|$)")
+
+
+def _escape_atx_heading_prefix(line: str) -> str:
+    """Neutralize leading ATX heading markers so scraped text cannot mint sections."""
+    stripped = line.lstrip()
+    if not stripped:
+        return line
+    leading = line[: len(line) - len(stripped)]
+    match = _ATX_HEADING_PREFIX.match(stripped)
+    if not match:
+        return line
+    hashes = match.group(1)
+    rest = stripped[len(hashes) :]
+    return f"{leading}{'\\#' * len(hashes)}{rest}"
+
+
+def _format_untrusted_evidence(
+    text: str,
+    limit: int,
+    *,
+    continuation_indent: str = "     ",
+) -> str:
+    """Truncate scraped text and keep it from injecting markdown structure.
+
+    Multi-line snippets previously broke out of the ``   - Evidence:`` indent
+    so a bare ``##`` from a jobs page became a sibling of engine section
+    headings inside the EVIDENCE FOR SYNTHESIS block (#874). Continuation
+    lines stay indented (CommonMark ATX headings need ≤3 leading spaces), and
+    leading ``#`` runs are escaped as defense in depth.
+    """
+    truncated = _truncate(text, limit)
+    if not truncated:
+        return truncated
+    lines = truncated.splitlines()
+    safe: list[str] = [_escape_atx_heading_prefix(lines[0])]
+    for line in lines[1:]:
+        safe.append(continuation_indent + _escape_atx_heading_prefix(line))
+    return "\n".join(safe)

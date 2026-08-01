@@ -7,6 +7,36 @@ from lib import http
 from lib import schema
 
 
+class DepthSettingsOverrideTests(unittest.TestCase):
+    def test_no_overrides_returns_depth_defaults(self):
+        settings = pipeline._resolve_depth_settings("deep", {})
+        self.assertEqual(pipeline.DEPTH_SETTINGS["deep"], settings)
+
+    def test_overrides_raise_caps_and_do_not_mutate_module_defaults(self):
+        before = dict(pipeline.DEPTH_SETTINGS["deep"])
+        settings = pipeline._resolve_depth_settings(
+            "deep", {"_max_per_source": 60, "_max_results": 200}
+        )
+        self.assertEqual(60, settings["per_stream_limit"])
+        self.assertEqual(200, settings["pool_limit"])
+        self.assertEqual(200, settings["rerank_limit"])
+        # Module-level defaults must be untouched (issue #716 regression guard).
+        self.assertEqual(before, pipeline.DEPTH_SETTINGS["deep"])
+
+    def test_overrides_can_also_lower_caps(self):
+        settings = pipeline._resolve_depth_settings("deep", {"_max_results": 10})
+        self.assertEqual(10, settings["rerank_limit"])
+
+    def test_zero_override_is_honored_not_swallowed(self):
+        # 0 is a valid explicit value (e.g. disable a source), not "unset".
+        settings = pipeline._resolve_depth_settings(
+            "deep", {"_max_results": 0, "_max_per_source": 0}
+        )
+        self.assertEqual(0, settings["pool_limit"])
+        self.assertEqual(0, settings["rerank_limit"])
+        self.assertEqual(0, settings["per_stream_limit"])
+
+
 class PipelineV3Tests(unittest.TestCase):
     def test_mock_pipeline_report_without_live_credentials(self):
         report = pipeline.run(
@@ -243,6 +273,33 @@ class TestSourceFetchCap(unittest.TestCase):
             f"X should be fetched at most 2 times, got {len(x_calls)}",
         )
 
+    @patch("lib.pipeline._retrieve_stream")
+    def test_zero_source_fetch_override_suppresses_capped_source(self, mock_retrieve):
+        """A 0 override is explicit and should suppress capped-source submissions."""
+        mock_retrieve.side_effect = lambda **kwargs: pipeline._mock_stream_results(
+            kwargs["source"], kwargs["subquery"]
+        )
+        pipeline.run(
+            topic="compare iPhone vs Android vs Pixel vs Samsung",
+            config={
+                "LAST30DAYS_REASONING_PROVIDER": "gemini",
+                "_max_source_fetches": 0,
+            },
+            depth="quick",
+            requested_sources=["reddit", "x"],
+            mock=True,
+        )
+        x_calls = [
+            call for call in mock_retrieve.call_args_list
+            if call.kwargs.get("source") == "x"
+        ]
+        reddit_calls = [
+            call for call in mock_retrieve.call_args_list
+            if call.kwargs.get("source") == "reddit"
+        ]
+        self.assertEqual([], x_calls)
+        self.assertGreater(len(reddit_calls), 0)
+
 
 class TestRateLimitSharing(unittest.TestCase):
     """429 signals should be shared across subqueries."""
@@ -355,6 +412,60 @@ class TestThinSourceRetryPlannedSource(unittest.TestCase):
         self.assertEqual(["x"], [call.kwargs["source"] for call in mock_retrieve.call_args_list])
         self.assertIn("x", bundle.items_by_source)
         self.assertEqual("https://x.com/example/status/100", bundle.items_by_source["x"][0].url)
+
+
+
+class TestTrustpilotNeverRetriedAsThin(unittest.TestCase):
+    @patch("lib.pipeline._retrieve_stream")
+    def test_trustpilot_excluded_from_thin_source_retry(self, mock_retrieve):
+        """Trustpilot returns at most one item by design, so the '<3 items'
+        thinness rule must never re-fetch it: a retry would bypass
+        MAX_SOURCE_FETCHES and re-resolve without the caller's
+        --trustpilot-domain (a lookalike-misattribution path)."""
+        mock_retrieve.return_value = ([], {})
+
+        plan = schema.QueryPlan(
+            intent="product",
+            freshness_mode="balanced_recent",
+            cluster_mode="none",
+            raw_topic="ThriftBooks",
+            subqueries=[
+                schema.SubQuery(
+                    label="primary",
+                    search_query="thriftbooks",
+                    ranking_query="What matters for ThriftBooks?",
+                    sources=["trustpilot", "x"],
+                )
+            ],
+            source_weights={"trustpilot": 1.0, "x": 1.0},
+        )
+        bundle = schema.RetrievalBundle(
+            items_by_source={
+                # one successful trustpilot item -- its normal success state,
+                # yet still "<3" and thus retry-eligible without the exclusion
+                "trustpilot": [
+                    _make_source_item("trustpilot", "tp1", "https://www.trustpilot.com/review/x.com"),
+                ],
+            }
+        )
+
+        pipeline._retry_thin_sources(
+            topic="ThriftBooks",
+            bundle=bundle,
+            plan=plan,
+            config={},
+            depth="default",
+            date_range=("2026-06-04", "2026-07-04"),
+            runtime=_make_runtime("bird"),
+            mock=False,
+            rate_limited_sources=set(),
+            rate_limit_lock=threading.Lock(),
+            settings=pipeline.DEPTH_SETTINGS["default"],
+        )
+
+        retried = [call.kwargs["source"] for call in mock_retrieve.call_args_list]
+        self.assertNotIn("trustpilot", retried)
+        self.assertIn("x", retried)  # other thin sources still retry
 
 
 def _make_runtime(x_backend="bird"):
@@ -1276,6 +1387,36 @@ class TestPerplexityAvailability(unittest.TestCase):
         self.assertTrue(diag["local_mode"])
 
 
+class TestLinkedinAvailability(unittest.TestCase):
+    """LinkedIn is power-user opt-in (INCLUDE_SOURCES=linkedin), unlike
+    tiktok/instagram which activate on SCRAPECREATORS_API_KEY alone. This
+    keeps existing SCRAPECREATORS_API_KEY holders from silently picking up a
+    new source — and spending new credits — on their next run."""
+
+    def test_not_available_with_key_alone(self):
+        sources = pipeline.available_sources({"SCRAPECREATORS_API_KEY": "test-key"})
+        self.assertNotIn("linkedin", sources)
+        # tiktok/instagram remain unconditional with just the key
+        self.assertIn("tiktok", sources)
+        self.assertIn("instagram", sources)
+
+    def test_available_with_key_and_include_sources(self):
+        sources = pipeline.available_sources(
+            {"SCRAPECREATORS_API_KEY": "test-key", "INCLUDE_SOURCES": "linkedin"}
+        )
+        self.assertIn("linkedin", sources)
+
+    def test_available_with_key_and_requested_sources(self):
+        sources = pipeline.available_sources(
+            {"SCRAPECREATORS_API_KEY": "test-key"}, requested_sources=["linkedin"]
+        )
+        self.assertIn("linkedin", sources)
+
+    def test_not_available_with_include_sources_but_no_key(self):
+        sources = pipeline.available_sources({"INCLUDE_SOURCES": "linkedin"})
+        self.assertNotIn("linkedin", sources)
+
+
 class TestKeylessGroundingAvailability(unittest.TestCase):
     """Grounding (general web) availability is host-aware.
 
@@ -1359,6 +1500,51 @@ class TestInnerMaxWorkers(unittest.TestCase):
             uncapped // 2,
             f"capped {capped} should be at most half of uncapped {uncapped}",
         )
+
+
+class TestScrapeCreatorsTierGating(unittest.TestCase):
+    """The onboarding Recommended vs Everything tiers must be real.
+
+    Recommended (key, no INCLUDE_SOURCES) = TikTok + Instagram only.
+    Everything (INCLUDE_SOURCES lists them) = also Threads, Pinterest, ...
+    """
+
+    KEY = {"SCRAPECREATORS_API_KEY": "k"}
+
+    def test_recommended_tier_runs_tiktok_instagram(self):
+        avail = pipeline.available_sources(dict(self.KEY))
+        self.assertIn("tiktok", avail)
+        self.assertIn("instagram", avail)
+
+    def test_threads_off_without_include_sources(self):
+        self.assertNotIn("threads", pipeline.available_sources(dict(self.KEY)))
+
+    def test_threads_on_with_include_sources(self):
+        cfg = {**self.KEY, "INCLUDE_SOURCES": "threads"}
+        self.assertIn("threads", pipeline.available_sources(cfg))
+
+    def test_pinterest_off_without_include_sources(self):
+        self.assertNotIn("pinterest", pipeline.available_sources(dict(self.KEY)))
+
+    def test_pinterest_on_with_persisted_include_sources(self):
+        # Regression: this failed before U6 because the pinterest gate read
+        # requested_sources only and ignored a persisted INCLUDE_SOURCES.
+        cfg = {**self.KEY, "INCLUDE_SOURCES": "pinterest"}
+        self.assertIn("pinterest", pipeline.available_sources(cfg))
+
+    def test_pinterest_on_via_requested_sources(self):
+        # The per-run --sources path must still work.
+        avail = pipeline.available_sources(dict(self.KEY), requested_sources=["pinterest"])
+        self.assertIn("pinterest", avail)
+
+    def test_everything_tier_enables_all(self):
+        cfg = {
+            **self.KEY,
+            "INCLUDE_SOURCES": "tiktok,instagram,threads,pinterest,youtube_comments,tiktok_comments",
+        }
+        avail = pipeline.available_sources(cfg)
+        self.assertIn("threads", avail)
+        self.assertIn("pinterest", avail)
 
 
 if __name__ == "__main__":
